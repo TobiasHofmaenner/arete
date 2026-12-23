@@ -298,7 +298,7 @@ func TestReconcile_SampledSegmentIsDeleted(t *testing.T) {
 		if !strings.Contains(c.Message, segName(1, 9)) {
 			t.Errorf("message = %q", c.Message)
 		}
-		l.pass(61 * time.Minute)
+		l.pass(11 * time.Minute)
 		l.reconcile()
 		if s := e3Samples(t, l.r); len(s) == 0 || slices.Contains(s, segName(1, 9)) {
 			t.Errorf("the next sample = %v", s)
@@ -324,6 +324,28 @@ func TestReconcile_SampledSegmentIsDeleted(t *testing.T) {
 		delete(l.s3.listErr, walgPrefix+"/wal_005/"+segName(1, 9))
 		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
 			metav1.ConditionUnknown, aretev1alpha1.ReasonSampledSegmentDeleted)
+	})
+
+	t.Run("the store cannot be asked before the Job is deleted", func(t *testing.T) {
+		l, w := start(t)
+		retention(w)
+		l.finish(labelLevelE3, 1, failed(9))
+		job := l.job(labelLevelE3)
+		job.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Minute))
+		job.Status.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-6 * time.Minute))
+		if err := l.r.Update(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.r.Status().Update(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		l.s3.listErr[walgPrefix+"/wal_005/"+segName(1, 9)] = "AccessDenied"
+		br := l.reconcile()
+		c := find(br, aretev1alpha1.ConditionSampledIntegrityValid)
+		wantCond(t, c, metav1.ConditionFalse, aretev1alpha1.ReasonSampledIntegrityFailed)
+		if !strings.Contains(c.Message, "could not check whether retention deleted") || !strings.Contains(c.Message, "AccessDenied") {
+			t.Errorf("message = %q", c.Message)
+		}
 	})
 
 	t.Run("the store lists but does not deliver", func(t *testing.T) {

@@ -490,9 +490,9 @@ func TestWaitingSince(t *testing.T) {
 		t.Errorf("first reconcile of a new repository: got %v", got)
 	}
 	repeated := e2Level(br)
-	repeated.lastRun = mtime(now.Add(-90 * time.Minute))
+	repeated.lastRun = mtime(now.Add(-40 * time.Minute))
 	if got := waitingSince(br, repeated, forcedAt, now); got.Sub(now.Add(-30*time.Minute)).Abs() > time.Second {
-		t.Errorf("a run without a good result is repeated after an hour: got %v", got)
+		t.Errorf("a run without a good result is repeated after ten minutes: got %v", got)
 	}
 	// Never ran: the wait began when the condition was first set to Unknown,
 	// however often the controller has been restarted since.

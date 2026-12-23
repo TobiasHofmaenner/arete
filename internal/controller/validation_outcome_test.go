@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,13 +68,17 @@ func (l *lifecycle) pass(d time.Duration) {
 	times := []*metav1.Time{
 		st.LastProbedAt, st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt,
 		st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt,
-		st.VerifiedLastSuccessfulFullRetrievalAt, st.FullRetrievalStartedAt,
+		st.VerifiedLastSuccessfulFullRetrievalAt, st.FullRetrievalStartedAt, st.LastUnreachableAt,
 	}
 	if st.LastFullRetrieval != nil {
 		times = append(times, &st.LastFullRetrieval.CompletedAt)
 	}
 	for i := range st.Conditions {
-		times = append(times, &st.Conditions[i].LastTransitionTime)
+		c := &st.Conditions[i]
+		times = append(times, &c.LastTransitionTime)
+		if since := noAnswerSince(c); since != nil {
+			c.Message = strings.Replace(c.Message, noAnswerNote+stamp(since.Time), noAnswerNote+stamp(since.Add(-d)), 1)
+		}
 	}
 	for _, t := range times {
 		if t != nil {
@@ -93,24 +98,23 @@ func TestReconcile_RejectedRepositoryIsValidatedAgainSoon(t *testing.T) {
 	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionMetadataValid),
 		metav1.ConditionFalse, aretev1alpha1.ReasonMetadataValidationFailed)
 
-	l.pass(50 * time.Minute)
+	l.pass(8 * time.Minute)
 	l.reconcile()
 	if n := countJobs(t, l.r); n != 0 {
-		t.Fatalf("started again after less than an hour: %d Jobs", n)
+		t.Fatalf("started again after less than ten minutes: %d Jobs", n)
 	}
-	l.pass(11 * time.Minute)
+	l.pass(3 * time.Minute)
 	l.reconcile()
 	l.finish(labelLevelE2, 0, "[]")
 	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
 }
 
-// interrupt ends a level's Job the way a drained node or a lost pod does.
-func (l *lifecycle) interrupt(level string) {
+// interrupt ends a level's Job for the given reason, and its pod is gone.
+func (l *lifecycle) interrupt(level, reason string) {
 	l.t.Helper()
 	j := l.job(level)
 	j.Status.Conditions = []batchv1.JobCondition{{
-		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded,
-		LastTransitionTime: metav1.Now(),
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: reason, LastTransitionTime: metav1.Now(),
 	}}
 	if err := l.r.Status().Update(context.Background(), j); err != nil {
 		l.t.Fatal(err)
@@ -120,11 +124,11 @@ func (l *lifecycle) interrupt(level string) {
 func TestReconcile_InterruptedRunKeepsTheProofAndIsRepeated(t *testing.T) {
 	l := startLifecycle(t, e2Only("interrupted", time.Now().Add(-6*time.Hour-time.Minute)))
 	l.reconcile()
-	l.interrupt(labelLevelE2)
+	l.interrupt(labelLevelE2, batchv1.JobReasonDeadlineExceeded)
 	br := l.reconcile()
 	c := find(br, aretev1alpha1.ConditionMetadataValid)
 	wantCond(t, c, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
-	if attemptReason(c) != aretev1alpha1.ReasonValidationInterrupted {
+	if attemptReason(c) != aretev1alpha1.ReasonValidationDeadlineExceeded {
 		t.Errorf("message = %q, want it to mention the interrupted run", c.Message)
 	}
 	wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
@@ -132,7 +136,7 @@ func TestReconcile_InterruptedRunKeepsTheProofAndIsRepeated(t *testing.T) {
 	l.reconcile()
 	l.wantEvents() // reported once
 
-	l.pass(61 * time.Minute)
+	l.pass(11 * time.Minute)
 	l.reconcile()
 	l.finish(labelLevelE2, 0, "[]")
 	br = l.reconcile()
@@ -144,11 +148,40 @@ func TestReconcile_InterruptedRunKeepsTheProofAndIsRepeated(t *testing.T) {
 	// Interrupted every time: the proof runs out.
 	l.pass(7 * time.Hour)
 	l.reconcile()
-	l.interrupt(labelLevelE2)
+	l.interrupt(labelLevelE2, batchv1.JobReasonDeadlineExceeded)
 	l.reconcile()
 	l.pass(2 * time.Hour)
 	br = l.reconcile()
 	wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
+}
+
+// The pause counts from the first run without an answer, whether or not the last
+// good result still stands and however long there has been none.
+func TestReconcile_PauseBetweenRunsWithoutAnAnswer(t *testing.T) {
+	for name, proven := range map[string]time.Duration{"proof stands": 7 * time.Hour, "expired long ago": 20 * time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			l := startLifecycle(t, e2Only("pause", time.Now().Add(-proven)))
+			l.s3.bucketErr = "ServiceUnavailable"
+			l.reconcile()
+			if proven > 9*time.Hour {
+				l.pass(5 * time.Hour) // Unknown for five hours, and no run could start
+			}
+			l.s3.bucketErr = ""
+			l.reconcile()
+			for _, pause := range []time.Duration{10 * time.Minute, 11 * time.Minute, 23 * time.Minute} {
+				l.interrupt(labelLevelE2, batchv1.JobReasonDeadlineExceeded)
+				l.reconcile()
+				l.pass(pause - time.Minute)
+				l.reconcile()
+				if n := countJobs(t, l.r); n != 0 {
+					t.Fatalf("repeated before %v have passed", pause)
+				}
+				l.pass(2 * time.Minute)
+				l.reconcile()
+				l.job(labelLevelE2)
+			}
+		})
+	}
 }
 
 // An E4 is repeated after a day only. A node that is drained once must not
@@ -169,7 +202,7 @@ func TestReconcile_InterruptedFullRetrieval(t *testing.T) {
 
 	l := startLifecycle(t, br)
 	l.reconcile()
-	l.interrupt(labelLevelE4)
+	l.interrupt(labelLevelE4, batchv1.JobReasonDeadlineExceeded)
 	l.reconcile()
 	l.pass(23 * time.Hour)
 	br = l.reconcile()
@@ -180,7 +213,7 @@ func TestReconcile_InterruptedFullRetrieval(t *testing.T) {
 
 	l.pass(2 * time.Hour)
 	l.reconcile()
-	l.interrupt(labelLevelE4)
+	l.interrupt(labelLevelE4, batchv1.JobReasonDeadlineExceeded)
 	l.reconcile()
 	l.pass(3 * time.Hour)
 	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionFullRetrievalCompleted),
@@ -215,6 +248,16 @@ func TestReconcile_FailureWhileTheStoreWasUnreachable(t *testing.T) {
 		"unreachable at a probe during the run": {
 			during: func(l *lifecycle) { l.s3.bucketErr = down; l.reconcile() },
 			status: metav1.ConditionUnknown, reason: aretev1alpha1.ReasonS3Unreachable},
+		"unreachable at a probe during the run, but not at the last one": {
+			during: func(l *lifecycle) { l.s3.bucketErr = down; l.reconcile(); l.s3.bucketErr = ""; l.reconcile() },
+			status: metav1.ConditionUnknown, reason: aretev1alpha1.ReasonS3Unreachable},
+		"unreachable only before the run": {
+			during: func(l *lifecycle) {
+				l.setStatus(func(br *aretev1alpha1.BackupRepository) {
+					br.Status.LastUnreachableAt = mtime(l.job(labelLevelE2).CreationTimestamp.Add(-time.Second))
+				})
+			},
+			status: metav1.ConditionFalse, reason: aretev1alpha1.ReasonMetadataValidationFailed},
 		"always reachable": {
 			status: metav1.ConditionFalse, reason: aretev1alpha1.ReasonMetadataValidationFailed},
 		"only arete's credentials were missing during the run": {
@@ -248,6 +291,66 @@ func TestReconcile_FailureWhileTheStoreWasUnreachable(t *testing.T) {
 			if l.runs(labelLevelE2, want) != 1 {
 				t.Errorf("the run was not counted as %s", want)
 			}
+		})
+	}
+}
+
+// A run by hand that may have ended with a rejection must not vanish behind an
+// earlier good result.
+func TestReconcile_DoubtfulRunByHand(t *testing.T) {
+	const rejected = "Fatal: repository contains errors\nSTATS rc=1 duration=10 bytes=5 objects=1 failed=1"
+	cases := map[string]struct {
+		end    func(l *lifecycle, level string)
+		reason string
+	}{
+		"the store was unreachable for a moment": {func(l *lifecycle, level string) {
+			l.s3.bucketErr = "SlowDown"
+			l.reconcile()
+			l.s3.bucketErr = ""
+			l.finish(level, 1, rejected)
+		}, aretev1alpha1.ReasonS3Unreachable},
+		"the pod is gone": {func(l *lifecycle, level string) {
+			l.interrupt(level, batchv1.JobReasonBackoffLimitExceeded)
+		}, aretev1alpha1.ReasonValidationResultLost},
+	}
+	for name, tc := range cases {
+		t.Run("full retrieval without an interval: "+name, func(t *testing.T) {
+			br := forcedE4("doubt-e4")
+			at := metav1.NewTime(time.Now().Add(-90 * 24 * time.Hour))
+			br.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: at, TriggerSource: aretev1alpha1.TriggerSourceManual}
+			br.Status.VerifiedLastSuccessfulFullRetrievalAt = &at
+			setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, goodResult)
+			l := startLifecycle(t, br)
+			l.reconcile()
+			tc.end(l, labelLevelE4)
+			for range 2 {
+				br = l.reconcile()
+				wantCond(t, find(br, aretev1alpha1.ConditionFullRetrievalCompleted), metav1.ConditionUnknown, tc.reason)
+				wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionUnknown, tc.reason)
+			}
+		})
+
+		t.Run("sampled retrieval: "+name, func(t *testing.T) {
+			br := provenAt(time.Now().Add(-time.Hour))
+			br.Name = "doubt-e3"
+			br.Spec.MetadataValidationInterval.Duration = 24 * time.Hour
+			br.Spec.SampledRetrievalInterval.Duration = 7 * 24 * time.Hour
+			br.Status.VerifiedLastValidationAt = mtime(time.Now().Add(-time.Second)) // E2 ran already
+			br.Annotations = map[string]string{
+				aretev1alpha1.AnnotationForceRevalidate: time.Now().Add(-2 * time.Second).Format(time.RFC3339),
+			}
+			l := startLifecycle(t, br)
+			l.reconcile()
+			tc.end(l, labelLevelE3)
+			c := find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid)
+			wantCond(t, c, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+			if attemptReason(c) != tc.reason {
+				t.Errorf("message = %q", c.Message)
+			}
+			l.update(func(br *aretev1alpha1.BackupRepository) { br.Annotations = nil })
+			l.pass(11 * time.Minute)
+			l.reconcile()
+			l.job(labelLevelE3) // not only after a week
 		})
 	}
 }

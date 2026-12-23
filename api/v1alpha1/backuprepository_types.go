@@ -365,8 +365,9 @@ type GrowthStatus struct {
 // fail and a performance baseline. Throughput trended over time flags
 // backend or network degradation BEFORE it becomes a recovery emergency.
 type FullRetrievalStatus struct {
-	// completedAt is when the E4 Job finished (regardless of success), or when
-	// it was created if its result was lost (reason ValidationResultLost).
+	// completedAt is when the E4 Job ended (regardless of success, and also if
+	// its validator never started), or when it was created if the Job was gone
+	// before arete read its result (reason ValidationResultLost).
 	CompletedAt metav1.Time `json:"completedAt"`
 
 	// durationSeconds is total wall time for the retrieval.
@@ -500,16 +501,19 @@ const (
 	// (spec.fullRetrievalPVCSize) was full when the validator failed.
 	ReasonValidatorVolumeFull = "ValidatorVolumeFull"
 
-	// ReasonValidationResultLost: a full retrieval was started, and its Job was
-	// gone before arete read the result. The run may have rejected the
-	// repository, so this replaces an earlier good result.
+	// ReasonValidationResultLost: a validation Job failed and its pod is gone, or
+	// the Job of a full retrieval was gone before arete read its result. The run
+	// may have rejected the repository.
+	//
+	// The same goes for ReasonS3Unreachable on a level: the validator failed, and
+	// a probe during the run could not read from the store either. With an
+	// interval, an earlier good result stays until it expires, and the run is
+	// repeated soon. Without one (a full retrieval started by hand) nothing would
+	// repeat it, so the condition becomes Unknown.
 	ReasonValidationResultLost = "ValidationResultLost"
 
 	// ReasonRepositoryLocked: the validator could not lock the repository,
 	// because another process held a lock for too long (restic only).
-	//
-	// A validator that failed while arete could not read from the store either
-	// reports ReasonS3Unreachable.
 	ReasonRepositoryLocked = "RepositoryLocked"
 
 	// ReasonSampledSegmentDeleted: retention deleted a WAL segment between the
@@ -559,6 +563,12 @@ type BackupRepositoryStatus struct {
 	// lastProbedAt is when the most recent E1 probe completed.
 	// +optional
 	LastProbedAt *metav1.Time `json:"lastProbedAt,omitempty"`
+
+	// lastUnreachableAt is when a probe last could not reach the store or not
+	// read from it. A validator that failed in a run during which this happened
+	// gave no answer about the repository (reason S3Unreachable).
+	// +optional
+	LastUnreachableAt *metav1.Time `json:"lastUnreachableAt,omitempty"`
 
 	// claimedLatestBackup is the producer-reported metadata of the most
 	// recent backup (parsed from format-specific sentinel files).
@@ -635,9 +645,9 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedGrowth *GrowthStatus `json:"observedGrowth,omitempty"`
 
-	// verifiedLastValidationAt is when the most recent E2 run finished,
-	// whatever its outcome. The MetadataValid condition carries the outcome.
-	// For "when was this last proven good" read
+	// verifiedLastValidationAt is when the most recent E2 Job ended, whatever
+	// became of it, also if its validator never started. The MetadataValid
+	// condition carries the outcome. For "when was this last proven good" read
 	// verifiedLastSuccessfulValidationAt.
 	// +optional
 	VerifiedLastValidationAt *metav1.Time `json:"verifiedLastValidationAt,omitempty"`
@@ -647,10 +657,10 @@ type BackupRepositoryStatus struct {
 	// +optional
 	VerifiedLastSuccessfulValidationAt *metav1.Time `json:"verifiedLastSuccessfulValidationAt,omitempty"`
 
-	// verifiedLastSampledRetrievalAt is when the most recent E3 run finished,
-	// whatever its outcome. The SampledIntegrityValid condition carries the
-	// outcome. For "when was this last proven good" read
-	// verifiedLastSuccessfulSampledRetrievalAt.
+	// verifiedLastSampledRetrievalAt is when the most recent E3 Job ended,
+	// whatever became of it, also if its validator never started. The
+	// SampledIntegrityValid condition carries the outcome. For "when was this
+	// last proven good" read verifiedLastSuccessfulSampledRetrievalAt.
 	// +optional
 	VerifiedLastSampledRetrievalAt *metav1.Time `json:"verifiedLastSampledRetrievalAt,omitempty"`
 
@@ -672,7 +682,7 @@ type BackupRepositoryStatus struct {
 
 	// fullRetrievalStartedAt is when the E4 Job was created whose result arete
 	// has not read yet. Absent when there is none. If that Job disappears before
-	// its result was read, FullRetrievalCompleted becomes Unknown with reason
+	// its result was read, FullRetrievalCompleted reports it with the reason
 	// ValidationResultLost.
 	// +optional
 	FullRetrievalStartedAt *metav1.Time `json:"fullRetrievalStartedAt,omitempty"`

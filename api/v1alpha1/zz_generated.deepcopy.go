@@ -304,6 +304,10 @@ func (in *BackupRepositoryStatus) DeepCopyInto(out *BackupRepositoryStatus) {
 		in, out := &in.LastProbedAt, &out.LastProbedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.LastUnreachableAt != nil {
+		in, out := &in.LastUnreachableAt, &out.LastUnreachableAt
+		*out = (*in).DeepCopy()
+	}
 	if in.ClaimedLatestBackup != nil {
 		in, out := &in.ClaimedLatestBackup, &out.ClaimedLatestBackup
 		*out = new(LatestBackupStatus)

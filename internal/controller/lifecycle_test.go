@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -91,6 +92,7 @@ func startLifecycle(t *testing.T, br *aretev1alpha1.BackupRepository, objs ...cl
 						return l.refuseJobs
 					}
 					obj.SetCreationTimestamp(metav1.Now())
+					obj.SetUID(types.UID(obj.GetName()))
 				}
 				return c.Create(ctx, obj, opts...)
 			},
@@ -224,7 +226,7 @@ var quotaExceeded = apierrors.NewForbidden(
 	schema.GroupResource{Group: "batch", Resource: "jobs"}, "x", errors.New("exceeded quota: small"))
 
 func TestReconcile_HealthIsLostAndRegained(t *testing.T) {
-	l := startLifecycle(t, e2Only("lifecycle", time.Now().Add(-7*time.Hour)))
+	l := startLifecycle(t, e2Only("lifecycle", time.Now().Add(-9*time.Hour))) // expired
 
 	l.refuseJobs = quotaExceeded
 	br := l.reconcile()
@@ -521,6 +523,15 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 	interrupted := unknown(e2Only("interrupted", t0), aretev1alpha1.ReasonValidationOverdue)
 	interrupted.Status.VerifiedLastValidationAt = mtime(t1)
 
+	// The API server does not store when that was: its CRD is older.
+	unrecorded := unknown(e2Only("unrecorded", t0), aretev1alpha1.ReasonValidationOverdue)
+	unrecorded.Status.VerifiedLastSuccessfulValidationAt = nil
+
+	// The first validator at the new location never started.
+	movedTried := unknown(moved.DeepCopy(), aretev1alpha1.ReasonValidatorImagePullFailed)
+	movedTried.Name = "moved-tried"
+	movedTried.Status.VerifiedLastValidationAt = mtime(t1)
+
 	// A full retrieval, the first one, may have rejected the repository.
 	lost := unknown(e2Only("lost", t0), aretev1alpha1.ReasonValidationResultLost)
 	setCond(lost, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
@@ -529,6 +540,8 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 
 	for name, br := range map[string]*aretev1alpha1.BackupRepository{
 		"expired":     unknown(e2Only("expired", t0), aretev1alpha1.ReasonValidationOverdue),
+		"unrecorded":  unrecorded,
+		"moved tried": movedTried,
 		"interrupted": interrupted,
 		"not started": unknown(e2Only("blocked", t0), aretev1alpha1.ReasonValidationJobRefused),
 		"moved":       unknown(moved, aretev1alpha1.ReasonLocationChanged),

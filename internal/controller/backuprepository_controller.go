@@ -287,6 +287,9 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	storeCtx, cancel := context.WithTimeout(ctx, storeTimeout)
 	defer cancel()
 	probe := probeRepository(storeCtx, br.Spec, creds)
+	if !probe.storeAnswered() {
+		br.Status.LastUnreachableAt = new(metav1.Now())
+	}
 
 	// Full listing: made when the inventory is due or when E3 needs a sample,
 	// and at most once per reconcile.
@@ -356,9 +359,15 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 // requeueAfter returns when to look at the repository again: after the probe
-// interval, or earlier when a level waits for its validator to start.
+// interval, or earlier when a level waits for its validator to start or
+// becomes due.
 func requeueAfter(br *aretev1alpha1.BackupRepository, levels ...levelOutcome) time.Duration {
 	next := br.Spec.ProbeInterval.Duration
+	for _, l := range validationLevels(br) {
+		if at, ok := l.dueAt(); ok && time.Until(at) > 0 {
+			next = min(next, time.Until(at)+time.Second)
+		}
+	}
 	for _, out := range levels {
 		if out.recheckAfter > 0 {
 			next = min(next, out.recheckAfter)
@@ -416,8 +425,7 @@ func (r *BackupRepositoryReconciler) writeStatus(
 //     runs starts on a later reconcile, in the order E2, E3, E4.
 //
 // p is the probe made in this reconcile. While it cannot reach the store no
-// Job is started, because its validator would fail for the same reason. When
-// it could not read from the store, a failed validator proves nothing either.
+// Job is started, because its validator would fail for the same reason.
 //
 // list provides the full listing E3 of a wal-g repository draws its sample
 // from. force2 to force4 say which levels the force annotations ask for,
@@ -448,7 +456,7 @@ func (r *BackupRepositoryReconciler) runValidations(
 	}
 	outcomes := []*levelOutcome{&e2.levelOutcome, &e3, &e4.levelOutcome}
 	for i, l := range validationLevels(br) {
-		r.explainRejection(ctx, br, creds, p.storeAnswered(), l, outcomes[i])
+		r.explainRejection(ctx, br, creds, l, outcomes[i])
 		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
 			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
 		}
@@ -748,8 +756,10 @@ type e4Outcome struct {
 
 // readJobs learns from a level's Jobs what happened since the last
 // reconcile: whether a run is in progress (and if its validator does not
-// start, why), and the result of a run that finished. ingest reads the
-// output of a Job whose validator gave an answer.
+// start, why), and the result of a Job that ended. Every Job that ended is an
+// attempt, also if its validator never started: the next one comes after a
+// pause, and other repositories go first. ingest reads the output of a Job
+// whose validator gave an answer.
 func (r *BackupRepositoryReconciler) readJobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, l validationLevel, jobs []batchv1.Job,
 	out *levelOutcome, ingest func(job *batchv1.Job) *metav1.Condition,
@@ -776,20 +786,9 @@ func (r *BackupRepositoryReconciler) readJobs(
 			out.recheckAfter = time.Minute
 			return
 		}
-		failure := explainFailedJob(br.Spec.Format, latest, newestOf(pods),
-			apimeta.FindStatusCondition(br.Status.Conditions, l.condition))
-		switch {
-		case failure.rejected:
-		case failure.started:
-			out.completedResult = r.noAnswerCondition(ctx, br, l, failure.why)
-		default:
-			// Not a run: nothing was validated and nothing was read from the
-			// store. The level stays due, and starts again once this Job is gone.
-			out.finishedJob = latest
-			if failure.why.reason != "" && !out.jobActive {
-				out.notRun = r.noAnswerCondition(ctx, br, l, failure.why)
-			}
-			return
+		if why := explainFailedJob(br.Spec.Format, latest, newestOf(pods),
+			apimeta.FindStatusCondition(br.Status.Conditions, l.condition)); why != nil {
+			out.completedResult = r.noAnswerCondition(ctx, br, l, *why)
 		}
 	}
 	if out.completedResult == nil {
@@ -938,10 +937,10 @@ func (r *BackupRepositoryReconciler) processE4(
 		out.stats = stats
 		return cond
 	})
-	if out.finishedJob != nil && out.completedResult != nil {
+	if out.finishedJob != nil {
 		if out.stats == nil {
 			// The Job ended without a STATS line: killed at its deadline,
-			// evicted, or it crashed. Record that a run finished anyway.
+			// evicted, never started, or it crashed. Record that it ended.
 			// Without this the same Job would be read again on every
 			// reconcile, a scheduled E4 would restart at once, and a
 			// failed on-demand E4 would vanish from status.
