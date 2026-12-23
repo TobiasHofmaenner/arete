@@ -256,6 +256,12 @@ The alert `AreteValidationWaiting` fires after two hours.
 
 **Pod security.** The pods meet the `restricted` Pod Security Standard. They also have a read-only root file system (`/tmp` is an `emptyDir`) and no service account token.
 
+## Permissions
+
+The controller's ClusterRole is generated from the code and holds only what the code uses. It can create Jobs, but not change or delete them, and it cannot create or delete its own custom resources. It may patch a `BackupRepository`, which it does only to remove the `arete.io/force-e4` annotation. Reading Secrets is needed for the credentials. Their content is read when needed and not cached: the controller keeps only their namespace and name in memory.
+
+`BackupRepositoryConditional` applies manifests of any kind, which needs additional rights. The chart adds one cluster-wide rule per entry in `backupRepositoryConditional.childResourceTargets`. Anyone who may create a `BackupRepositoryConditional` and a ConfigMap in a namespace can have the controller create objects of these kinds in that namespace, so list only the kinds you use.
+
 ## Operator escape hatches
 
 ### `arete.io/force-revalidate`

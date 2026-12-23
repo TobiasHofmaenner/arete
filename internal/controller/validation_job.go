@@ -209,8 +209,9 @@ const jobNameLabel = "job-name"
 // validatorPods returns the pods of a validation Job, the newest first. There
 // is more than one when a pod was evicted and replaced.
 //
-// A finished Job is read only once, so a moment without an answer is bridged
-// here: it would lose the result, or the reason why the validator was killed.
+// Pods are read from the API server (see ClientOptions). A finished Job is read
+// only once, so a moment without an answer is bridged here: it would lose the
+// result, or the reason why the validator was killed.
 func (r *BackupRepositoryReconciler) validatorPods(ctx context.Context, job *batchv1.Job) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	backoff := wait.Backoff{Steps: 4, Duration: 500 * time.Millisecond, Factor: 2}

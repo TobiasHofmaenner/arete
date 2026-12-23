@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -61,15 +62,23 @@ type BackupRepositoryConditionalReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositoryconditionals,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositoryconditionals/status,verbs=get;update;patch
+// finalizers update: as for BackupRepository, needed to set an owner reference
+// on the applied child. configmaps (and secrets, see the BackupRepository
+// controller) get: read a manifest; list and watch: metadata only, to react to
+// an edited manifest.
+//
+// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositoryconditionals,verbs=get;list;watch
+// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositoryconditionals/status,verbs=patch
 // +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositoryconditionals/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+//
 // Note on child-resource RBAC: the controller materializes arbitrary
-// K8s objects and therefore needs broad write permissions on whatever
-// GVKs users plug in. The chart grants a curated default (cnpg
-// Cluster) and documents how to extend; users add their own
-// ClusterRole bindings for additional GVKs.
+// K8s objects and therefore needs write permissions on whatever GVKs
+// users plug in. The generated role above grants none of them. The Helm
+// chart adds one rule per entry of
+// backupRepositoryConditional.childResourceTargets, cluster-wide; for an
+// installation without the chart, bind an additional ClusterRole to the
+// manager's service account. Server-side apply needs create and patch.
 
 func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	ctx context.Context, req ctrl.Request,
@@ -154,7 +163,12 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		r.setBRConditionalCondition(&brc,
 			aretev1alpha1.BRConditionalDecided, metav1.ConditionFalse,
 			sourceCond.Reason, sourceCond.Message)
-		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
+		if patchErr := r.Status().Patch(ctx, &brc, patch); patchErr != nil || !errors.Is(err, errManifestUnreadable) {
+			return ctrl.Result{}, patchErr
+		}
+		// No watch event follows when the API server failed to answer, so
+		// return the error to try again.
+		return ctrl.Result{}, err
 	}
 
 	// 4. Parse YAML into an unstructured object.
@@ -307,6 +321,17 @@ func pickVariant(spec aretev1alpha1.BackupRepositoryConditionalSpec, state brSta
 	return nil, ""
 }
 
+// errManifestUnreadable marks a manifest source that could not be read, as
+// opposed to one that does not exist or is incomplete.
+var errManifestUnreadable = errors.New("manifest source could not be read")
+
+func manifestReadError(err error) error {
+	if apierrors.IsNotFound(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errManifestUnreadable, err)
+}
+
 // readManifestSource fetches the manifest YAML from either the
 // referenced ConfigMap or Secret in the BRC's namespace. Returns the
 // raw bytes, a status condition describing the outcome, and an error
@@ -333,7 +358,7 @@ func (r *BackupRepositoryConditionalReconciler) readManifestSource(
 				Status:  metav1.ConditionFalse,
 				Reason:  aretev1alpha1.BRConditionalReasonManifestSourceMiss,
 				Message: fmt.Sprintf("ConfigMap %s: %s", key, err.Error()),
-			}, err
+			}, manifestReadError(err)
 		}
 		raw, ok := cm.Data[ref.ConfigMap.Key]
 		if !ok {
@@ -361,7 +386,7 @@ func (r *BackupRepositoryConditionalReconciler) readManifestSource(
 				Status:  metav1.ConditionFalse,
 				Reason:  aretev1alpha1.BRConditionalReasonManifestSourceMiss,
 				Message: fmt.Sprintf("Secret %s: %s", key, err.Error()),
-			}, err
+			}, manifestReadError(err)
 		}
 		raw, ok := secret.Data[ref.Secret.Key]
 		if !ok {
@@ -442,19 +467,26 @@ func (r *BackupRepositoryConditionalReconciler) mapBRToConditionals(
 	return requests
 }
 
-// mapManifestSourceToConditionals returns reconcile requests for every
-// BRC that references the given ConfigMap/Secret as its manifest source.
-// Wired via Watches() so editing the source manifest re-applies the
-// child without waiting for the next reconcile tick.
-func (r *BackupRepositoryConditionalReconciler) mapManifestSourceToConditionals(
+// mapConfigMapToConditionals and mapSecretToConditionals return reconcile
+// requests for every BRC that references the given ConfigMap/Secret as its
+// manifest source. Wired via WatchesMetadata() so editing the source manifest
+// re-applies the child without waiting for the next reconcile tick, and
+// without holding the content of either kind in memory.
+func (r *BackupRepositoryConditionalReconciler) mapConfigMapToConditionals(
 	ctx context.Context, obj client.Object,
 ) []reconcile.Request {
-	name, namespace := obj.GetName(), obj.GetNamespace()
-	_, isCM := obj.(*corev1.ConfigMap)
-	_, isSecret := obj.(*corev1.Secret)
-	if !isCM && !isSecret {
-		return nil
-	}
+	return r.mapManifestSourceToConditionals(ctx, obj.GetNamespace(), obj.GetName(), true)
+}
+
+func (r *BackupRepositoryConditionalReconciler) mapSecretToConditionals(
+	ctx context.Context, obj client.Object,
+) []reconcile.Request {
+	return r.mapManifestSourceToConditionals(ctx, obj.GetNamespace(), obj.GetName(), false)
+}
+
+func (r *BackupRepositoryConditionalReconciler) mapManifestSourceToConditionals(
+	ctx context.Context, namespace, name string, isCM bool,
+) []reconcile.Request {
 	var list aretev1alpha1.BackupRepositoryConditionalList
 	if err := r.List(ctx, &list, client.InNamespace(namespace)); err != nil {
 		return nil
@@ -505,13 +537,13 @@ func (r *BackupRepositoryConditionalReconciler) SetupWithManager(mgr ctrl.Manage
 			&aretev1alpha1.BackupRepository{},
 			handler.EnqueueRequestsFromMapFunc(r.mapBRToConditionals),
 		).
-		Watches(
+		WatchesMetadata(
 			&corev1.ConfigMap{},
-			handler.EnqueueRequestsFromMapFunc(r.mapManifestSourceToConditionals),
+			handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToConditionals),
 		).
-		Watches(
+		WatchesMetadata(
 			&corev1.Secret{},
-			handler.EnqueueRequestsFromMapFunc(r.mapManifestSourceToConditionals),
+			handler.EnqueueRequestsFromMapFunc(r.mapSecretToConditionals),
 		).
 		Named("backuprepositoryconditional").
 		Complete(r)

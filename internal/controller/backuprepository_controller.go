@@ -56,6 +56,12 @@ import (
 // for credentialsTransientTolerance before any condition flips.
 var ErrCredentialsSecretNotFound = errors.New("credentials secret not found")
 
+// errCredentialsSecretUnreadable is returned when reading the Secret failed
+// for any other reason, for example because the API server did not answer. The
+// Secret is read from the API server each time (see ClientOptions), so this
+// can happen in every reconcile and is tolerated like a missing Secret.
+var errCredentialsSecretUnreadable = errors.New("credentials secret could not be read")
+
 // credentialsTransientTolerance bounds how long we wait for a missing
 // Secret to reappear before declaring the BR un-Reachable. Exists so a
 // DR drill that briefly destroys the tenant namespace doesn't take down
@@ -124,14 +130,28 @@ type BackupRepositoryReconciler struct {
 	legacyClaimsChecked sync.Map
 }
 
-// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories/status,verbs=get;update;patch
+// What each permission is for. rbac_test.go runs the manager with exactly
+// these rules and fails when one is missing or unused.
+//
+//   - backuprepositories patch: remove the force-e4 annotation once honoured.
+//   - backuprepositories/finalizers update: never written, but the API server
+//     asks for it when a Job is created with an owner reference that blocks
+//     the owner's deletion (admission plugin
+//     OwnerReferencesPermissionEnforcement).
+//   - secrets get: read the credentials. list and watch: metadata only, to
+//     react to a rotation.
+//   - pods list and pods/log get: read a finished validator's result.
+//   - persistentvolumeclaims get and delete: remove the volume an earlier
+//     version kept per repository (removeLegacyE4Claim).
+//
+// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories/status,verbs=patch
 // +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=list;watch;create
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
 
 func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -169,19 +189,21 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		// few seconds during a DR drill where the tenant namespace is
 		// being torn down + recreated) doesn't flip the BR's status to
 		// degraded — which would in turn make every dependent BRC flip
-		// its decision and tear apart the recovery path itself. Any
-		// other credential error (forbidden, malformed, missing keys)
-		// is reported immediately.
-		if errors.Is(err, ErrCredentialsSecretNotFound) {
+		// its decision and tear apart the recovery path itself. The same
+		// goes for an API server that does not answer the read for a
+		// moment. Any other credential error (missing keys) is reported
+		// immediately.
+		if errors.Is(err, ErrCredentialsSecretNotFound) || errors.Is(err, errCredentialsSecretUnreadable) {
 			firstSeen, _ := r.credsTransient.LoadOrStore(req.NamespacedName, time.Now())
 			elapsed := time.Since(firstSeen.(time.Time))
 			if elapsed < credentialsTransientTolerance {
 				log.Info("credentials transiently unavailable; preserving status",
+					"cause", err.Error(),
 					"elapsed", elapsed,
 					"tolerance", credentialsTransientTolerance)
 				return ctrl.Result{RequeueAfter: credentialsTransientRequeue}, nil
 			}
-			log.Info("credentials missing beyond tolerance; flipping status",
+			log.Info("credentials unavailable beyond tolerance; flipping status",
 				"elapsed", elapsed, "err", err)
 		}
 		return r.recordCredentialsFailure(ctx, &br, err)
@@ -902,7 +924,7 @@ func (r *BackupRepositoryReconciler) resolveCredentials(
 		if apierrors.IsNotFound(err) {
 			return S3Credentials{}, fmt.Errorf("%w: %s", ErrCredentialsSecretNotFound, key)
 		}
-		return S3Credentials{}, fmt.Errorf("get secret %s: %w", key, err)
+		return S3Credentials{}, fmt.Errorf("%w: %s: %w", errCredentialsSecretUnreadable, key, err)
 	}
 
 	mapping := br.Spec.S3.CredentialsSecret.KeyMapping
@@ -1466,13 +1488,11 @@ func rollupAND(cs []metav1.Condition, condTypes ...string) metav1.Condition {
 // BackupRepository that references the given Secret as its credentialsSecret.
 // Wired via Watches() so credential rotation triggers an immediate reprobe
 // rather than waiting for the next probeInterval tick.
+//
+// The watch delivers metadata only, never the Secret's content.
 func (r *BackupRepositoryReconciler) mapSecretToRepositories(
-	ctx context.Context, obj client.Object,
+	ctx context.Context, secret client.Object,
 ) []reconcile.Request {
-	secret, ok := obj.(*corev1.Secret)
-	if !ok {
-		return nil
-	}
 	var list aretev1alpha1.BackupRepositoryList
 	if err := r.List(ctx, &list); err != nil {
 		return nil
@@ -1480,7 +1500,7 @@ func (r *BackupRepositoryReconciler) mapSecretToRepositories(
 	var requests []reconcile.Request
 	for i := range list.Items {
 		ref := list.Items[i].Spec.S3.CredentialsSecret
-		if ref.Name == secret.Name && ref.Namespace == secret.Namespace {
+		if ref.Name == secret.GetName() && ref.Namespace == secret.GetNamespace() {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: client.ObjectKeyFromObject(&list.Items[i]),
 			})
@@ -1518,7 +1538,7 @@ func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(r.nextInQueue),
 			builder.WithPredicates(slotFreedPredicate{}),
 		).
-		Watches(
+		WatchesMetadata(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.mapSecretToRepositories),
 		).

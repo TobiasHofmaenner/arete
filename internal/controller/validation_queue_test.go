@@ -522,6 +522,42 @@ func TestReconcile_LostCredentialsLeaveTheQueueButStayVisible(t *testing.T) {
 	}
 }
 
+// Secrets are read from the API server in every reconcile. A server that does
+// not answer once must not turn a healthy repository into an unreachable one.
+func TestReconcile_UnreadableSecretIsToleratedBriefly(t *testing.T) {
+	r, br := waitingRepository(t, "slow-api")
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, o client.Object, opts ...client.GetOption) error {
+			if _, ok := o.(*corev1.Secret); ok {
+				return errors.New("etcdserver: request timed out")
+			}
+			return c.Get(ctx, key, o, opts...)
+		},
+	})
+	status := func() *metav1.Condition {
+		var got aretev1alpha1.BackupRepository
+		if err := r.Get(context.Background(), client.ObjectKeyFromObject(br), &got); err != nil {
+			t.Fatal(err)
+		}
+		for i := range got.Status.Conditions {
+			if got.Status.Conditions[i].Type == aretev1alpha1.ConditionReachable {
+				return &got.Status.Conditions[i]
+			}
+		}
+		return nil
+	}
+	reconcileOnce(t, r, br.Name)
+	if c := status(); c != nil {
+		t.Fatalf("status changed after a single failed read: %+v", c)
+	}
+	// It lasts: now it has to be said.
+	r.credsTransient.Store(reconcileRequest(br.Name).NamespacedName, time.Now().Add(-time.Hour))
+	reconcileOnce(t, r, br.Name)
+	if c := status(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("a Secret that stays unreadable is not reported: %+v", c)
+	}
+}
+
 func TestCheckMaxConcurrentValidations(t *testing.T) {
 	for n, ok := range map[int]bool{-1: false, 0: false, 1: true, 4: true, 64: true, 65: false} {
 		if err := CheckMaxConcurrentValidations(n); (err == nil) != ok {

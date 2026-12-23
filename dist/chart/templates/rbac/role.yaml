@@ -6,11 +6,16 @@ metadata:
   labels:
     {{- include "chart.labels" . | nindent 4 }}
   name: arete-manager-role
+{{- /*
+  The rules up to childResourceTargets are a copy of config/rbac/role.yaml,
+  which is generated from the code. A test compares the two.
+*/}}
 rules:
 - apiGroups:
   - ""
   resources:
   - configmaps
+  - secrets
   verbs:
   - get
   - list
@@ -20,20 +25,14 @@ rules:
   resources:
   - persistentvolumeclaims
   verbs:
-  - create
   - delete
   - get
-  - list
-  - watch
 - apiGroups:
   - ""
   resources:
   - pods
-  - secrets
   verbs:
-  - get
   - list
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -44,14 +43,10 @@ rules:
   - arete.arete.io
   resources:
   - backuprepositories
-  - backuprepositoryconditionals
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - arete.arete.io
@@ -66,17 +61,21 @@ rules:
   - backuprepositories/status
   - backuprepositoryconditionals/status
   verbs:
-  - get
   - patch
-  - update
+- apiGroups:
+  - arete.arete.io
+  resources:
+  - backuprepositoryconditionals
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - batch
   resources:
   - jobs
   verbs:
   - create
-  - delete
-  - get
   - list
   - watch
 {{- /*

@@ -86,6 +86,12 @@ of the GitHub release.
 
 ### Security
 
+- The manager's role is reduced to the requests it makes. It can no longer
+  create or delete arete's own custom resources or delete Jobs, and leader
+  election no longer has access to ConfigMaps.
+- The manager keeps Jobs in memory only if they carry arete's label, and of
+  Secrets and ConfigMaps only the name and namespace. It used to hold every Job,
+  Pod, ConfigMap and Secret of the cluster, including the content.
 - Built with Go 1.27.5, which fixes five vulnerabilities in the standard library
   that arete can reach: GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051
   and GO-2026-7052.
