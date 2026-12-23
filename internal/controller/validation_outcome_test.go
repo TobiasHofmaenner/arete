@@ -464,6 +464,18 @@ func TestReconcile_ResultOfAFullRetrievalIsLost(t *testing.T) {
 		}
 	})
 
+	t.Run("the clock was set back in between", func(t *testing.T) {
+		l := startLifecycle(t, forcedE4("lost-clock"))
+		l.reconcile()
+		l.finish(labelLevelE4, 1, rejected)
+		l.deleteJobs()
+		l.setStatus(func(br *aretev1alpha1.BackupRepository) {
+			br.Status.FullRetrievalStartedAt = mtime(time.Now().Add(24 * time.Hour))
+		})
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionHealthy),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidationResultLost)
+	})
+
 	t.Run("with an interval: repeated after a day", func(t *testing.T) {
 		br := forcedE4("lost-scheduled")
 		br.Annotations = nil

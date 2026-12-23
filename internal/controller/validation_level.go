@@ -522,7 +522,6 @@ func discardFutureResults(br *aretev1alpha1.BackupRepository, now time.Time) {
 	forget(&st.VerifiedLastSuccessfulSampledRetrievalAt)
 	forget(&st.LastForceRevalidatedAt)
 	forget(&st.LastForcedE4At)
-	forget(&st.FullRetrievalStartedAt)
 	if st.ObservedInventory != nil {
 		forget(&st.ObservedInventory.ObservedAt) // of unknown age, so it is taken again
 	}
@@ -536,4 +535,9 @@ func discardFutureResults(br *aretev1alpha1.BackupRepository, now time.Time) {
 		}
 	}
 	forget(&st.VerifiedLastSuccessfulFullRetrievalAt)
+	// The same for one whose result has not been read. Without its start time
+	// nobody would notice that the result was lost.
+	if inFuture(st.FullRetrievalStartedAt) {
+		st.FullRetrievalStartedAt = new(metav1.NewTime(now))
+	}
 }
