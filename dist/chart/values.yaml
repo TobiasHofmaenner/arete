@@ -105,7 +105,8 @@ backupRepositoryConditional:
 validationJobs:
   # How many validation Jobs may run in the cluster at the same time, from 1 to
   # 64. Repositories that are due wait for a free slot: a validation forced
-  # through an annotation goes first, then the one that has waited longest.
+  # through an annotation goes first, then the one whose last validation Job
+  # ended longest ago.
   # What waits is exported as arete_validation_waiting_since_timestamp_seconds
   # and raises the alert AreteValidationWaiting after two and a half hours.
   maxConcurrent: 4

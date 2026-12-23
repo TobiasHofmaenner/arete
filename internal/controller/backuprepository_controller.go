@@ -1223,6 +1223,9 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	}
 	for i, l := range validationLevels(br) {
 		recordValidationRun(br, l.name, outcomes[i])
+		if outcomes[i].jobActive && outcomes[i].notRun != nil {
+			r.queue.wakeNext() // the Job has given its slot back, see runningValidations
+		}
 	}
 	return nil
 }

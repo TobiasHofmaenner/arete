@@ -102,7 +102,7 @@ func main() {
 	flag.BoolVar(&printVersion, "version", false, "Print the version and exit.")
 	flag.IntVar(&maxConcurrentValidations, "max-concurrent-validations", controller.DefaultMaxConcurrentValidations,
 		"How many validation Jobs (E2 to E4) may run in the cluster at the same time, from 1 to 64. "+
-			"Repositories that are due wait for a free slot, the one that has waited longest goes first.")
+			"Repositories that are due wait for a free slot, the one whose last validation Job ended longest ago goes first.")
 	flag.StringVar(&validationJobResources, "validation-job-resources", controller.DefaultValidationJobResources,
 		"Resource requests and limits of the validation Jobs, as JSON in the form of a container's resources.")
 	// Production logging: JSON lines, no stack trace below error level. Pass

@@ -113,30 +113,35 @@ func TestValidationLimit_HoldsAcrossRepositoriesAndRestarts(t *testing.T) {
 	}
 }
 
-func TestValidationLimit_LongestWaitingGoesFirst(t *testing.T) {
+// The last attempt counts at any level, also one that was read just now and is
+// not in the status yet. When the run became due does not matter.
+func TestValidationLimit_LongestAgoGoesFirst(t *testing.T) {
 	running := namedRepository("running", 9*time.Hour)
-	young, old := namedRepository("young", time.Minute), namedRepository("old", 5*time.Hour)
-	r := jobTestReconciler(t, running, young, old)
+	recent, old := namedRepository("recent", 6*time.Hour), namedRepository("old", 5*time.Hour)
+	tried := finishedJob("e3-failed", labelLevelE3, recent, time.Now().Add(-time.Minute), false)
+	tried.Labels[labelOwnerName] = recent.Name
+	r := jobTestReconciler(t, running, recent, old, tried)
 	r.MaxConcurrentValidations = 1
 
 	askE2(r, running)
-	askE2(r, young)
+	askE2(r, recent)
 	askE2(r, old)
 	finishJobOf(t, r, running)
 
-	// The younger one happens to be reconciled first. It must leave the slot.
-	out := askE2(r, young)
+	// The one tried a minute ago happens to be reconciled first. It must leave
+	// the slot, although it has been due for longer.
+	out := askE2(r, recent)
 	if out.jobActive {
-		t.Fatal("a repository that has waited for a minute overtook one that has waited for five hours")
+		t.Fatal("a repository that was tried a minute ago overtook one that was tried eleven hours ago")
 	}
 	if !strings.Contains(out.wait.detail, "1 repositories go first") {
 		t.Errorf("detail does not say that another goes first: %q", out.wait.detail)
 	}
 	if out := askE2(r, old); !out.jobActive {
-		t.Fatalf("the longest waiting repository did not get the free slot: %+v", out.wait)
+		t.Fatalf("the repository whose turn it is did not get the free slot: %+v", out.wait)
 	}
 	finishJobOf(t, r, old)
-	if out := askE2(r, young); !out.jobActive {
+	if out := askE2(r, recent); !out.jobActive {
 		t.Fatalf("the last in the queue never got a slot: %+v", out.wait)
 	}
 }
@@ -246,14 +251,14 @@ func TestClaimSlot_CountsJobsBeingCreated(t *testing.T) {
 	r := jobTestReconciler(t)
 	r.MaxConcurrentValidations = 1
 	a, b := namedRepository("a", 2*time.Hour), namedRepository("b", time.Hour)
-	if wait := r.claimSlot(context.Background(), a, time.Now()); wait != nil {
+	if wait := r.claimSlot(t.Context(), a, e2Level(a), time.Now()); wait != nil {
 		t.Fatalf("got wait %+v", wait)
 	}
-	if wait := r.claimSlot(context.Background(), b, time.Now()); wait == nil {
+	if wait := r.claimSlot(t.Context(), b, e2Level(b), time.Now()); wait == nil {
 		t.Fatal("the slot was given away twice")
 	}
 	r.queue.started(a.UID, false)
-	if wait := r.claimSlot(context.Background(), b, time.Now()); wait != nil {
+	if wait := r.claimSlot(t.Context(), b, e2Level(b), time.Now()); wait != nil {
 		t.Fatalf("the reservation was not given back: %+v", wait)
 	}
 }
@@ -329,7 +334,7 @@ func TestValidationQueue_HandsOnASlotWithoutAJob(t *testing.T) {
 		refuse := false
 		r := newQueue(t, &refuse)
 		r.MaxConcurrentValidations = 2
-		r.queue.waiting = map[string]queueTicket{"b": {since: time.Now()}}
+		r.queue.waiting = map[string]queueTicket{"b": {last: time.Now()}}
 		sampled := e3Repository(newFakeS3(t), "sampled", 3)
 		out := r.processE3(t.Context(), sampled, func() (*fullListing, error) { return nil, errListingQueued },
 			time.Time{}, false, true)
@@ -345,7 +350,7 @@ func TestValidationQueue_HandsOnASlotWithoutAJob(t *testing.T) {
 	t.Run("the first in the queue leaves it", func(t *testing.T) {
 		refuse := false
 		r := newQueue(t, &refuse)
-		r.queue.waiting = map[string]queueTicket{"a": {since: t0}, "b": {since: t1}}
+		r.queue.waiting = map[string]queueTicket{"a": {last: t0}, "b": {last: t1}}
 		if err := r.Delete(t.Context(), namedRepository("a", 0)); err != nil {
 			t.Fatal(err)
 		}
@@ -420,6 +425,32 @@ func TestRunningValidations(t *testing.T) {
 	}
 	if len(got) != 1 || !got[owner.UID] {
 		t.Fatalf("got %v, want %s only", got, owner.UID)
+	}
+}
+
+// A Job whose validator does not start gives its slot to the next repository
+// as soon as the status says why, and keeps its own repository busy.
+func TestRunningValidations_ValidatorDoesNotStart(t *testing.T) {
+	stuck := namedRepository("stuck", 2*time.Hour)
+	setCond(stuck, aretev1alpha1.ConditionMetadataValid, withNoAnswer(goodResult,
+		condUnknown(aretev1alpha1.ReasonValidatorImagePullFailed, "ErrImagePull"), false))
+	for age, want := range map[time.Duration]int{
+		time.Minute:                 1, // the status is about an earlier Job
+		podStartGrace + time.Minute: 0,
+	} {
+		r := jobTestReconciler(t, stuck, func() *batchv1.Job {
+			job := activeJob(stuck, time.Now().Add(-age))
+			job.Labels[labelOwnerName] = stuck.Name
+			return job
+		}())
+		running, err := r.runningValidations(t.Context(), r.Client)
+		if err != nil || len(running) != want {
+			t.Errorf("a Job that has waited for %v: %d slots used, want %d (%v)", age, len(running), want, err)
+		}
+		if e2, _, _ := r.runValidations(t.Context(), stuck.DeepCopy(), S3Credentials{}, probeResult{Reachable: true},
+			nil, time.Time{}, false, false, false); !e2.jobActive || countJobs(t, r) != 1 {
+			t.Errorf("the repository got a second Job: %+v", e2.levelOutcome)
+		}
 	}
 }
 
