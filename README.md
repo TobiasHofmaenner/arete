@@ -227,7 +227,7 @@ Every reconcile cycle publishes:
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 8 alerts covering Health rollup, Reachable, BackupCurrent, per-layer failures, validation halt, throughput regression (gated by `prometheus.rules.enable`)
+- `PrometheusRule` with 10 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validation halt, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
 
 A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
 
