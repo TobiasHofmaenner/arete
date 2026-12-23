@@ -249,8 +249,6 @@ func TestWalkRepository_InterruptedIsAnError(t *testing.T) {
 	}
 }
 
-func walSegment(i int) string { return fmt.Sprintf("0000000100000000%08X", i) }
-
 // Every segment must have the same chance to be retrieved, in particular the
 // old ones: damage in data nobody reads any more is what E3 has to find.
 func TestWalkRepository_SampleIsFair(t *testing.T) {
@@ -258,12 +256,12 @@ func TestWalkRepository_SampleIsFair(t *testing.T) {
 	f.pageSize = 7
 	const segments, sampled, rounds = 40, 10, 600
 	for i := range segments {
-		f.put(walgPrefix+"/wal_005/"+walSegment(i)+".lz4", "x", t0)
+		f.put(walgPrefix+"/wal_005/"+segName(1, uint64(i))+".lz4", "x", t0)
 	}
 	// None of these is a segment wal-g can fetch.
 	f.put(walgPrefix+"/wal_005/00000002.history.lz4", "x", t0)
-	f.put(walgPrefix+"/wal_005/"+walSegment(3)+".00000028.backup.lz4", "x", t0)
-	f.put(walgPrefix+"/basebackups_005/base_"+walSegment(3)+"/tar_partitions/part_1.tar.lz4", "x", t0)
+	f.put(walgPrefix+"/wal_005/"+segName(1, 3)+".00000028.backup.lz4", "x", t0)
+	f.put(walgPrefix+"/basebackups_005/base_"+segName(1, 3)+"/tar_partitions/part_1.tar.lz4", "x", t0)
 
 	spec := f.spec(walgPrefix, aretev1alpha1.BackupFormatWalg)
 	spec.SampledRetrievalObjects = new(int32(sampled))
@@ -275,18 +273,24 @@ func TestWalkRepository_SampleIsFair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := len(slices.Compact(slices.Clone(l.walSample))); n != sampled || !slices.IsSorted(l.walSample) {
-			t.Fatalf("want %d different segments in order, got %v", sampled, l.walSample)
-		}
+		names := make([]string, 0, sampled)
 		for _, s := range l.walSample {
-			drawn[s]++
+			names = append(names, s.String())
+			drawn[s.String()]++
+			// Also when it was drawn from the middle of the listing.
+			if s.first != (s.walgSegment == walgSegment{1, 0, 0}) {
+				t.Fatalf("%v is marked first = %v", s, s.first)
+			}
+		}
+		if n := len(slices.Compact(slices.Clone(names))); n != sampled || !slices.IsSorted(names) {
+			t.Fatalf("want %d different segments in order, got %v", sampled, names)
 		}
 	}
 	// Expected 150 draws each, standard deviation 10.6. Six of them off by
 	// chance happens about once in ten million runs.
 	const want, tolerance = rounds * sampled / segments, 64
 	for i := range segments {
-		if n := drawn[walSegment(i)]; n < want-tolerance || n > want+tolerance {
+		if n := drawn[segName(1, uint64(i))]; n < want-tolerance || n > want+tolerance {
 			t.Errorf("segment %d of %d was drawn %d times, want about %d", i, segments, n, want)
 		}
 	}
@@ -690,7 +694,7 @@ func e3Repository(f *fakeS3, name string, segments int) *aretev1alpha1.BackupRep
 	br.Spec.SampledRetrievalObjects = new(int32(10))
 	f.put(br.Spec.S3.Prefix+"/basebackups_005/base_000000010000000000000001_backup_stop_sentinel.json", validSentinel, t0)
 	for i := range segments {
-		f.put(br.Spec.S3.Prefix+"/wal_005/"+walSegment(i)+".lz4", "x", t0)
+		f.put(br.Spec.S3.Prefix+"/wal_005/"+segName(1, uint64(i))+".lz4", "x", t0)
 	}
 	return br
 }
@@ -705,7 +709,11 @@ func e3Samples(t *testing.T, r *BackupRepositoryReconciler) []string {
 		return nil
 	}
 	script := strings.Join(jobs.Items[0].Spec.Template.Spec.Containers[0].Args, " ")
-	return regexp.MustCompile(`\b[0-9A-F]{24}\b`).FindAllString(script, -1)
+	loop := regexp.MustCompile(`for s in ([0-9A-F ]+); do`).FindStringSubmatch(script)
+	if loop == nil {
+		t.Fatalf("no segments in the script of the E3 Job:\n%s", script)
+	}
+	return strings.Fields(loop[1])
 }
 
 func TestReconcile_E3TakesPartInTheLimit(t *testing.T) {

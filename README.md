@@ -117,6 +117,7 @@ Events are emitted on changes, not on every reconcile. `BackupRepository` is clu
 |---|---|---|
 | `MetadataValid` | `wal-g backup-list` reaches the repository with the configured credentials | anything about a single backup: the command only lists names |
 | `BackupComplete` | Every file of the newest base backup exists (metadata, all tar parts, and the same for the backups a delta backup builds on), and the WAL is archived without a gap from the start of that backup to the newest segment, across timeline switches | that the files can be decrypted, or that older base backups are complete |
+| `SampledIntegrityValid` | The sampled WAL segments can be downloaded, decrypted and decompressed, have their full length, and carry the timeline and position of their name in their header | anything about segments that were not sampled, or the checksums of the records inside |
 | `FullRetrievalCompleted` | `wal-g backup-fetch` restored the newest base backup and exited 0 | that all tar parts existed (wal-g does not notice a missing one; `BackupComplete` does) or that PostgreSQL starts on the result |
 
 `BackupComplete` is `False` with the reason `BackupFilesMissing` or `WALSegmentsMissing`, and the message names the missing part or the missing range. PostgreSQL ends a recovery to the latest state at the first gap without an error, so a gap silently costs everything after it. A new base backup repairs both cases.

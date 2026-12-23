@@ -128,6 +128,11 @@ of the GitHub release.
   number of objects that was too small, down to zero.
 - An inventory of zero objects is checked again on every probe, so a repository
   that has received data no longer counts as empty until the next inventory.
+- A sampled retrieval (E3) of a wal-g repository accepted any file that was not
+  empty, also one that was cut off by a failed decryption. It now compares
+  length, position and timeline in the header of each segment with its name.
+- The sample of E3 could contain upload metadata (`<segment>.json`) in place of a
+  WAL segment, and wal-g downloaded the segments behind each sample as well.
 - A validator pod that is evicted or drained is replaced within the deadline of
   the Job. It used to fail the Job and report the repository as invalid.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
