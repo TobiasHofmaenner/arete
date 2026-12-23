@@ -27,6 +27,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -61,6 +62,34 @@ var errNoSample = errors.New("no listing to draw the sample from")
 // the repository may not be listed now.
 type listFunc func() (*fullListing, error)
 
+// unusedListing is a listing made for an E3 Job that has not been created.
+type unusedListing struct {
+	listing    *fullListing
+	at         time.Time
+	uid        types.UID // of the BackupRepository
+	generation int64
+}
+
+// listOnceFor returns a listFunc that keeps the listing until a Job was created
+// from it. As long as the Job is refused, E3 stays due on every probe, and that
+// must not list the whole repository every time. A listing older than
+// inventoryRetryInterval, or from before a change of the spec, is made again.
+func (r *BackupRepositoryReconciler) listOnceFor(br *aretev1alpha1.BackupRepository, list listFunc) listFunc {
+	return func() (*fullListing, error) {
+		if v, ok := r.unusedListings.Load(br.Name); ok {
+			u := v.(unusedListing)
+			if u.uid == br.UID && u.generation == br.Generation && time.Since(u.at) < inventoryRetryInterval {
+				return u.listing, nil
+			}
+		}
+		l, err := list()
+		if err == nil && len(l.walSample) > 0 { // finding no segments costs no listing
+			r.unusedListings.Store(br.Name, unusedListing{l, time.Now(), br.UID, br.Generation})
+		}
+		return l, err
+	}
+}
+
 // spawnE3Job creates an E3 sampled-retrieval Job. For wal-g, the sample is
 // drawn from a full listing of the repository, which list provides; for
 // restic the Job uses restic's own `--read-data-subset` random sampling and
@@ -68,7 +97,11 @@ type listFunc func() (*fullListing, error)
 func (r *BackupRepositoryReconciler) spawnE3Job(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 ) (*batchv1.Job, error) {
-	cmd, args, env, err := e3CommandArgsEnv(br, list)
+	// Before the listing, because without an image there will be no Job.
+	if _, err := r.validatorImageFor(br.Spec.Format); err != nil {
+		return nil, err
+	}
+	cmd, args, env, err := e3CommandArgsEnv(br, r.listOnceFor(br, list))
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +116,11 @@ func (r *BackupRepositoryReconciler) spawnE3Job(
 	if err != nil {
 		return nil, err
 	}
-	return job, r.submitValidationJob(ctx, job)
+	if err := r.submitValidationJob(ctx, job); err != nil {
+		return nil, err
+	}
+	r.unusedListings.Delete(br.Name)
+	return job, nil
 }
 
 // e3CommandArgsEnv builds per-format Job invocation parameters.

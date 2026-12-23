@@ -94,7 +94,8 @@ of the GitHub release.
   once, also from the metrics.
 - A sampled retrieval of a wal-g repository draws its sample from the same
   listing that renews the inventory. If the listing fails, it waits up to an
-  hour before the next attempt.
+  hour before the next attempt. If the Job cannot be created, the sample is kept
+  for up to an hour instead of listing the repository on every probe.
 - A validator that was killed for its memory use, or stopped at the deadline of
   its Job, gives no answer (`ValidatorOutOfMemory`, `ValidationDeadlineExceeded`).
   Both were reported as `False`, as if the repository were damaged. A run without

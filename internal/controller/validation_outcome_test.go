@@ -24,6 +24,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 	aretemetrics "github.com/TobiasHofmaenner/arete/internal/metrics"
@@ -267,4 +269,68 @@ func TestReconcile_LevelEnabledAgainStartsLikeANewOne(t *testing.T) {
 			t.Error("the alert on expired results fires before the first run could finish")
 		}
 	}
+}
+
+// E3 stays due while its Job cannot be created. That must not list the whole
+// repository on every probe.
+func TestReconcile_E3WithoutAJobDoesNotListAgain(t *testing.T) {
+	const probes = 4
+	refused := func(t *testing.T) (*fakeS3, *BackupRepositoryReconciler, *aretev1alpha1.BackupRepository, *error) {
+		f := newFakeS3(t)
+		br := e3Repository(f, "refused", 30)
+		br.Status.ObservedInventory = inventoryOf(time.Now().Add(-time.Minute), 31) // not due
+		r := startController(t, br)
+		err := error(quotaExceeded)
+		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if isJob(obj) && obj.GetLabels()[labelLevel] == labelLevelE3 && err != nil {
+					return err
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+		return f, r, br, &err
+	}
+
+	t.Run("the Job is refused", func(t *testing.T) {
+		f, r, br, refusal := refused(t)
+		for range probes {
+			got := probe(t.Context(), t, r, br.Name)
+			wantCond(t, find(got, aretev1alpha1.ConditionSampledIntegrityValid),
+				metav1.ConditionUnknown, aretev1alpha1.ReasonValidationJobRefused)
+		}
+		if n := f.walks(); n != 1 {
+			t.Errorf("%d full listings in %d probes, want 1", n, probes)
+		}
+
+		// An old sample may name segments that retention has deleted since.
+		v, _ := r.unusedListings.Load(br.Name)
+		old := v.(unusedListing)
+		old.at = old.at.Add(-inventoryRetryInterval)
+		r.unusedListings.Store(br.Name, old)
+		probe(t.Context(), t, r, br.Name)
+		if n := f.walks(); n != 2 {
+			t.Errorf("an hour later: %d full listings, want 2", n)
+		}
+
+		*refusal = nil
+		probe(t.Context(), t, r, br.Name)
+		if len(e3Samples(t, r)) == 0 || f.walks() != 2 {
+			t.Errorf("the Job was not created from the sample at hand: %d full listings", f.walks())
+		}
+		if _, ok := r.unusedListings.Load(br.Name); ok {
+			t.Error("the next run would retrieve the same segments again")
+		}
+	})
+
+	t.Run("there is no validator image", func(t *testing.T) {
+		f, r, br, _ := refused(t)
+		r.ValidatorImages.Walg = ""
+		for range probes {
+			probe(t.Context(), t, r, br.Name)
+		}
+		if n := f.walks(); n != 0 {
+			t.Errorf("%d full listings for a Job that cannot be built", n)
+		}
+	})
 }

@@ -124,6 +124,10 @@ type BackupRepositoryReconciler struct {
 	// successful one was made is in status.observedInventory.
 	lastListings sync.Map
 
+	// unusedListings holds, per BR name, the listing of a wal-g repository made
+	// for an E3 Job that could not be created (value: unusedListing).
+	unusedListings sync.Map
+
 	// walgChecks holds, per BR name, the last completeness check of a wal-g
 	// repository (value: walgCheck). In memory only: after a restart every
 	// repository is checked again when its turn comes.
@@ -185,6 +189,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// deleted repository does not keep reporting its last values.
 			r.credsTransient.Delete(req.NamespacedName)
 			r.lastListings.Delete(req.Name)
+			r.unusedListings.Delete(req.Name)
 			r.walgChecks.Delete(req.Name)
 			r.legacyClaimsChecked.Delete(req.Name)
 			r.queue.leave(req.Name)

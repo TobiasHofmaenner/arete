@@ -44,7 +44,7 @@ Listing every object of a repository is the heaviest request arete makes. It is 
 - **One repository at a time.** A repository that is due while another is being listed does its normal probe, waits in line without occupying a worker, and is listed as soon as its turn comes. The order is first come, first served.
 - **Spread over the interval.** Each repository is listed once per `metadataValidationInterval`, at a point in the interval that is derived from its name.
 - **Kept across restarts.** `status.observedInventory.observedAt` records when it was taken, `status.observedLocation` (format, endpoint, bucket and prefix) which repository it describes. After a restart only repositories that are due are listed. When the spec points to another repository, the old numbers are removed at once.
-- **One listing for both purposes.** A listing made for E3 also renews the inventory.
+- **One listing for both purposes.** A listing made for E3 also renews the inventory. If the E3 Job cannot be created, its sample is kept for up to an hour.
 
 A listing is aborted when the store sends nothing for two minutes, or after ten minutes in all, and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
 
