@@ -322,6 +322,22 @@ func TestAdoptSuccessTimes(t *testing.T) {
 	if st.VerifiedLastSuccessfulSampledRetrievalAt != nil {
 		t.Error("the last run failed; when one succeeded is not known")
 	}
+
+	// The older version ran in between: it recorded a newer good run, but not
+	// that it was the last good one.
+	st.VerifiedLastValidationAt = mtime(t1)
+	adoptSuccessTimes(br)
+	if !st.VerifiedLastSuccessfulValidationAt.Time.Equal(t1) {
+		t.Errorf("last success = %v, want the time of the good run after it, %v", st.VerifiedLastSuccessfulValidationAt, t1)
+	}
+	// Still True, but the last run gave no answer.
+	st.VerifiedLastValidationAt = mtime(t2)
+	setCond(br, aretev1alpha1.ConditionMetadataValid,
+		withNoAnswer(goodResult, condUnknown(aretev1alpha1.ReasonValidationInterrupted, "x")))
+	adoptSuccessTimes(br)
+	if !st.VerifiedLastSuccessfulValidationAt.Time.Equal(t1) {
+		t.Errorf("an interrupted run was taken for a proof: %v", st.VerifiedLastSuccessfulValidationAt)
+	}
 }
 
 func TestDiscardObsoleteResults(t *testing.T) {

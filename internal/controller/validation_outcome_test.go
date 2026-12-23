@@ -232,3 +232,16 @@ func TestReconcile_NoJobWhileTheStoreIsUnreachable(t *testing.T) {
 		t.Errorf("the Job runs, but the metric says it waits: %v", series)
 	}
 }
+
+// The controller is set back to a version that does not know the time of the
+// last success, and then updated again.
+func TestReconcile_ResultsOfAnOlderVersionInBetweenCount(t *testing.T) {
+	br := e2Only("downgraded", time.Now().Add(-48*time.Hour))
+	br.Status.VerifiedLastValidationAt = mtime(time.Now().Add(-time.Hour))
+	l := startLifecycle(t, br)
+	got := l.reconcile()
+	wantCond(t, find(got, aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	if st := got.Status; !st.VerifiedLastSuccessfulValidationAt.Equal(st.VerifiedLastValidationAt) {
+		t.Errorf("last success = %v, last run = %v", st.VerifiedLastSuccessfulValidationAt, st.VerifiedLastValidationAt)
+	}
+}

@@ -266,13 +266,16 @@ func recordSuccess(lastSuccess **metav1.Time, out levelOutcome) {
 }
 
 // adoptSuccessTimes fills the verifiedLastSuccessful* fields of a status
-// written by a version of arete that did not have them: a condition that is
-// True describes the most recent run, so that run succeeded.
+// written by a version of arete that does not have them, also when that version
+// ran in between and left older times in them. A condition that is True
+// describes the most recent run, so that run succeeded, unless the message
+// says that it gave no answer.
 func adoptSuccessTimes(br *aretev1alpha1.BackupRepository) {
 	st := &br.Status
 	for _, l := range validationLevels(br) {
-		if l.lastSuccess != nil || l.lastRun == nil ||
-			!apimeta.IsStatusConditionTrue(st.Conditions, l.condition) {
+		c := apimeta.FindStatusCondition(st.Conditions, l.condition)
+		if l.lastRun == nil || l.lastRunSucceeded() ||
+			c == nil || c.Status != metav1.ConditionTrue || attemptReason(c) != "" {
 			continue
 		}
 		at := l.lastRun.DeepCopy()
