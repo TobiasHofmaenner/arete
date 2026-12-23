@@ -32,7 +32,8 @@ import (
 //
 //   - True: the validator proved the repository good, and that proof is not
 //     older than the level's interval allows. A later run that was stopped, or
-//     could not reach or lock the repository, takes nothing away from it.
+//     could not reach or lock the repository, takes nothing away from it. Only
+//     a run that may have ended with a rejection arete did not see does.
 //   - False: the validator ran and rejected the repository. This stays until
 //     a later run accepts it; age or a run that could not start does not turn
 //     "known bad" into "unknown".
@@ -235,7 +236,10 @@ type levelOutcome struct {
 	// was stopped before it could give an answer.
 	completedResult *metav1.Condition
 	completedAt     *time.Time
-	finishedJob     *batchv1.Job // the Job of that run
+
+	// finishedJob is the finished Job that was read in this reconcile. Without
+	// a completedResult its validator never started.
+	finishedJob *batchv1.Job
 
 	// notRun says why a wanted run could not start; nil if it did, if none is
 	// wanted, or if it only waits for its turn. Always Unknown.
@@ -327,7 +331,8 @@ func settleLevel(
 	switch {
 	case out.completedResult != nil:
 		if current != nil && current.Status == metav1.ConditionTrue &&
-			out.completedResult.Status == metav1.ConditionUnknown {
+			out.completedResult.Status == metav1.ConditionUnknown &&
+			out.completedResult.Reason != aretev1alpha1.ReasonValidationResultLost {
 			current = withNoAnswer(current, out.completedResult)
 		} else {
 			current = replaceResult(current, out.completedResult)
@@ -411,14 +416,17 @@ func attemptReason(c *metav1.Condition) string {
 
 // provenResultLapsed reports whether arete cannot vouch for the repository
 // only because a result that used to be good is too old, could not be
-// renewed, or belongs to another location, or because the check of the newest
-// base backup has no answer yet (its last WAL segment may still be on its way).
+// renewed, or belongs to another location, because a full retrieval gave a
+// result that was lost, or because the check of the newest base backup has no
+// answer yet (its last WAL segment may still be on its way).
 // The most recent answer of the validator, if there is one at this location,
 // was not a rejection: a rejected level stays False until it is accepted.
 func provenResultLapsed(br *aretev1alpha1.BackupRepository) bool {
 	for _, l := range validationLevels(br) {
-		if apimeta.IsStatusConditionPresentAndEqual(br.Status.Conditions, l.condition, metav1.ConditionUnknown) &&
-			(l.lastSuccess != nil || (l.lastRun == nil && br.Status.LocationChangedAt != nil)) {
+		c := apimeta.FindStatusCondition(br.Status.Conditions, l.condition)
+		if c != nil && c.Status == metav1.ConditionUnknown &&
+			(l.lastSuccess != nil || c.Reason == aretev1alpha1.ReasonValidationResultLost ||
+				(l.lastRun == nil && br.Status.LocationChangedAt != nil)) {
 			return true
 		}
 	}
@@ -472,6 +480,7 @@ func discardLocation(br *aretev1alpha1.BackupRepository, note string, now time.T
 	st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt = nil, nil
 	st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = nil, nil
 	st.LastFullRetrieval, st.VerifiedLastSuccessfulFullRetrievalAt = nil, nil
+	st.FullRetrievalStartedAt = nil
 	st.ClaimedLatestBackup, st.DetectedFormat, st.DetectedVersion = nil, "", ""
 	st.ObservedInventory, st.ObservedGrowth, st.ObservedNewestWALSegment = nil, nil, nil
 
@@ -513,6 +522,7 @@ func discardFutureResults(br *aretev1alpha1.BackupRepository, now time.Time) {
 	forget(&st.VerifiedLastSuccessfulSampledRetrievalAt)
 	forget(&st.LastForceRevalidatedAt)
 	forget(&st.LastForcedE4At)
+	forget(&st.FullRetrievalStartedAt)
 	if st.ObservedInventory != nil {
 		forget(&st.ObservedInventory.ObservedAt) // of unknown age, so it is taken again
 	}

@@ -61,7 +61,7 @@ func askE2(r *BackupRepositoryReconciler, br *aretev1alpha1.BackupRepository) e2
 // finishJobOf marks the running Job of a repository as complete.
 func finishJobOf(t *testing.T, r *BackupRepositoryReconciler, br *aretev1alpha1.BackupRepository) {
 	t.Helper()
-	jobs, err := r.listValidationJobs(context.Background(), br, "")
+	jobs, err := r.listValidationJobs(context.Background(), r.Client, br, "")
 	if err != nil {
 		t.Fatal(err)
 	}

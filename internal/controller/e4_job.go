@@ -49,11 +49,38 @@ const labelTriggerSource = "arete.arete.io/trigger-source"
 // can take much longer than E2/E3's 10-minute window.
 const e4ActiveDeadline = 1 * time.Hour
 
-// listE4Jobs returns all E4 Jobs for the BackupRepository.
+// listE4Jobs returns the E4 Jobs that validate the repository br points at now.
 func (r *BackupRepositoryReconciler) listE4Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
-	return r.listValidationJobs(ctx, br, labelLevelE4)
+	jobs, err := r.listValidationJobs(ctx, r.Client, br, labelLevelE4)
+	jobs = jobsAtCurrentLocation(br, jobs)
+	if err != nil || len(jobs) > 0 || br.Status.FullRetrievalStartedAt == nil {
+		return jobs, err
+	}
+	// There should be one. Ask the API server before it counts as lost: a Job
+	// created a moment ago may not have reached the cache.
+	jobs, err = r.listValidationJobs(ctx, r.liveReader(), br, labelLevelE4)
+	return jobsAtCurrentLocation(br, jobs), err
+}
+
+// lostFullRetrieval returns the outcome of a full retrieval whose Job is gone
+// and whose result was never read, because arete did not run during the ten
+// minutes Kubernetes keeps a finished Job, or somebody deleted the Job.
+//
+// Nothing repeats an E4 without an interval, so a rejection would vanish
+// without a trace. E2 and E3 need no such record: they stay due and run again.
+func lostFullRetrieval(br *aretev1alpha1.BackupRepository, l validationLevel, startedAt metav1.Time) e4Outcome {
+	trigger := aretev1alpha1.TriggerSourceScheduled
+	if br.Spec.FullRetrievalInterval == nil {
+		trigger = aretev1alpha1.TriggerSourceManual
+	}
+	out := e4Outcome{stats: &aretev1alpha1.FullRetrievalStatus{CompletedAt: startedAt, TriggerSource: trigger}}
+	out.completedAt = &startedAt.Time
+	out.completedResult = condUnknown(aretev1alpha1.ReasonValidationResultLost, fmt.Sprintf(
+		"the full retrieval started at %s has no Job any more and arete had not read its result, "+
+			"which may have been a rejection; %s", stamp(startedAt.Time), l.proven()))
+	return out
 }
 
 // e4JobName produces a deterministic name unique per (BR, time-bucket).

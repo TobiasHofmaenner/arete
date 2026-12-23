@@ -70,11 +70,13 @@ For each validation level there are two times: when the last run finished, whate
 | E3 | `verifiedLastSampledRetrievalAt` | `verifiedLastSuccessfulSampledRetrievalAt` |
 | E4 | `lastFullRetrieval.completedAt` | `verifiedLastSuccessfulFullRetrievalAt` |
 
+`fullRetrievalStartedAt` is set while an E4 runs, until its result was read.
+
 ### What a validation condition says
 
 `MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
 
-- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message. The proof expires at the same time as without that run.
+- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message. The proof expires at the same time as without that run. Only a full retrieval whose result was lost replaces it (`ValidationResultLost`), because that run may have been a rejection.
 - **False**: a validator ran to its end and failed, and arete's own probe could reach the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
 - **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
 
@@ -91,6 +93,7 @@ For each validation level there are two times: when the last run finished, whate
 | `RepositoryLocked` | restic gave up because another process held a lock on the repository (exit code 11) |
 | `S3Unreachable` | The validator failed while arete's own probe could not reach the store either |
 | `SampledSegmentDeleted` | Retention deleted a WAL segment after E3 had chosen it, and no base backup needs it |
+| `ValidationResultLost` | A full retrieval was started, and its Job was gone before arete read the result |
 | `ValidationPending` | A new run is in progress after an attempt without an answer |
 
 **What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, when a probe during or right after the run could not reach the store, and when retention deleted a sampled WAL segment before it was fetched (arete looks at the store itself: a missing segment that a base backup still needs is a rejection). Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
@@ -391,7 +394,9 @@ kubectl annotate br my-repo arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --o
 
 The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` becomes Unknown with reason `ValidationSetupFailed` and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
 
-The value is recorded in `status.lastForcedE4At` once the resulting E4 Job completes, so the same annotation won't loop. Bump the timestamp to trigger a fresh run.
+Once the Job exists and `status.fullRetrievalStartedAt` is written, arete removes the annotation. Annotate again to trigger a fresh run. An annotation that stays, for example because a scheduled E4 was already running, is honored by the next result: its value is then in `status.lastForcedE4At` and starts nothing.
+
+Kubernetes deletes a finished Job after ten minutes. If arete did not read the result in that time, `FullRetrievalCompleted` becomes Unknown with reason `ValidationResultLost`. Without `fullRetrievalInterval` it stays so until you start another run.
 
 ### Transient credentials tolerance
 

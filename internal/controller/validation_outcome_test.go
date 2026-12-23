@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,7 +67,7 @@ func (l *lifecycle) pass(d time.Duration) {
 	times := []*metav1.Time{
 		st.LastProbedAt, st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt,
 		st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt,
-		st.VerifiedLastSuccessfulFullRetrievalAt,
+		st.VerifiedLastSuccessfulFullRetrievalAt, st.FullRetrievalStartedAt,
 	}
 	if st.LastFullRetrieval != nil {
 		times = append(times, &st.LastFullRetrieval.CompletedAt)
@@ -373,5 +375,204 @@ func TestReconcile_FinishedJobIsReadOnceWhenTheCacheIsBehind(t *testing.T) {
 	}
 	if n := runs.GetCounter().GetValue(); n != 1 {
 		t.Errorf("one run was counted %v times", n)
+	}
+}
+
+// requestE4 asks for a full retrieval by hand.
+func requestE4(br *aretev1alpha1.BackupRepository) {
+	metav1.SetMetaDataAnnotation(&br.ObjectMeta, aretev1alpha1.AnnotationForceE4,
+		time.Now().Add(-2*time.Second).Format(time.RFC3339))
+}
+
+// forcedE4 is a repository that is validated at E2, has no fullRetrievalInterval
+// and has never been retrieved. A full retrieval is requested.
+func forcedE4(name string) *aretev1alpha1.BackupRepository {
+	br := e2Only(name, time.Now())
+	class, size := "fast", resource.MustParse("10Gi")
+	br.Spec.FullRetrievalStorageClass, br.Spec.FullRetrievalPVCSize = &class, &size
+	requestE4(br)
+	return br
+}
+
+// Kubernetes deletes a finished Job after ten minutes. If arete does not read
+// it in that time, a rejection must not vanish.
+func TestReconcile_ResultOfAFullRetrievalIsLost(t *testing.T) {
+	const rejected = "ERROR: failed to decrypt\nSTATS rc=1 duration=10 bytes=5 objects=1 failed=1"
+	lose := func(t *testing.T, br *aretev1alpha1.BackupRepository) (*lifecycle, *aretev1alpha1.BackupRepository) {
+		t.Helper()
+		l := startLifecycle(t, br)
+		if got := l.reconcile(); got.Status.FullRetrievalStartedAt == nil {
+			t.Fatal("the status does not say that a full retrieval was started")
+		}
+		l.finish(labelLevelE4, 1, rejected)
+		l.deleteJobs()
+		l.events()
+		return l, l.reconcile()
+	}
+
+	t.Run("without an interval", func(t *testing.T) {
+		l, br := lose(t, forcedE4("lost-forced"))
+		wantCond(t, find(br, aretev1alpha1.ConditionFullRetrievalCompleted),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidationResultLost)
+		wantCond(t, find(br, aretev1alpha1.ConditionHealthy),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidationResultLost)
+		l.wantEvents(eventValidationNoResult)
+		if l.runs(labelLevelE4, runIncomplete) != 1 {
+			t.Error("the lost run was not counted")
+		}
+		if br.Status.FullRetrievalStartedAt != nil || br.Status.LastFullRetrieval == nil {
+			t.Errorf("the run was not recorded: %+v", br.Status)
+		}
+
+		// Nobody asked for a second one, and only a second one can answer.
+		l.pass(5 * time.Hour)
+		br = l.reconcile()
+		if n := countJobs(t, l.r); n != 0 {
+			t.Fatalf("%d Jobs started without a request", n)
+		}
+		wantCond(t, find(br, aretev1alpha1.ConditionHealthy),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidationResultLost)
+		l.wantEvents()
+
+		l.update(requestE4)
+		l.reconcile()
+		l.finish(labelLevelE4, 0, "STATS rc=0 duration=10 bytes=5 objects=1 failed=0")
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	})
+
+	t.Run("after a good result", func(t *testing.T) {
+		br := forcedE4("lost-proven")
+		at := metav1.NewTime(time.Now().Add(-time.Hour))
+		br.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: at, TriggerSource: aretev1alpha1.TriggerSourceManual}
+		br.Status.VerifiedLastSuccessfulFullRetrievalAt = &at
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, goodResult)
+		_, br = lose(t, br)
+		wantCond(t, find(br, aretev1alpha1.ConditionFullRetrievalCompleted),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidationResultLost)
+	})
+
+	t.Run("after a rejection", func(t *testing.T) {
+		br := forcedE4("lost-rejected")
+		br.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{
+			CompletedAt: metav1.NewTime(time.Now().Add(-time.Hour)), TriggerSource: aretev1alpha1.TriggerSourceManual}
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, condFalse(aretev1alpha1.ReasonFullRetrievalFailed, "damaged"))
+		_, br = lose(t, br)
+		c := find(br, aretev1alpha1.ConditionFullRetrievalCompleted)
+		wantCond(t, c, metav1.ConditionFalse, aretev1alpha1.ReasonFullRetrievalFailed)
+		if attemptReason(c) != aretev1alpha1.ReasonValidationResultLost {
+			t.Errorf("message = %q", c.Message)
+		}
+	})
+
+	t.Run("with an interval: repeated after a day", func(t *testing.T) {
+		br := forcedE4("lost-scheduled")
+		br.Annotations = nil
+		br.Spec.FullRetrievalInterval = &metav1.Duration{Duration: 7 * 24 * time.Hour}
+		l, _ := lose(t, br)
+		l.pass(5 * time.Hour)
+		l.reconcile()
+		if n := countJobs(t, l.r); n != 0 {
+			t.Fatalf("a full retrieval was repeated after five hours: %d Jobs", n)
+		}
+		l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.MetadataValidationInterval.Duration = 48 * time.Hour })
+		l.pass(20 * time.Hour)
+		l.reconcile()
+		l.job(labelLevelE4)
+	})
+}
+
+func TestReconcile_FullRetrievalIsNotTakenForLost(t *testing.T) {
+	t.Run("its result was read", func(t *testing.T) {
+		l := startLifecycle(t, forcedE4("read"))
+		l.reconcile()
+		l.finish(labelLevelE4, 0, "STATS rc=0 duration=10 bytes=5 objects=1 failed=0")
+		if br := l.reconcile(); br.Status.FullRetrievalStartedAt != nil {
+			t.Error("the result was read, but the run still counts as unread")
+		}
+		l.deleteJobs()
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionFullRetrievalCompleted),
+			metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	})
+
+	t.Run("its validator never started", func(t *testing.T) {
+		l := startLifecycle(t, forcedE4("not-started"))
+		l.reconcile()
+		l.finish(labelLevelE4, 128, "")
+		var pods corev1.PodList
+		if err := l.r.List(t.Context(), &pods); err != nil || len(pods.Items) != 1 {
+			t.Fatal(len(pods.Items), err)
+		}
+		pods.Items[0].Status = failedPod(corev1.ContainerStateTerminated{ExitCode: 128, Reason: "StartError"}).Status
+		if err := l.r.Status().Update(t.Context(), &pods.Items[0]); err != nil {
+			t.Fatal(err)
+		}
+		l.reconcile()
+		l.deleteJobs()
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionFullRetrievalCompleted),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonValidatorConfigError)
+	})
+
+	t.Run("the cache does not have its Job yet", func(t *testing.T) {
+		l := startLifecycle(t, forcedE4("e4-cache-behind"))
+		l.reconcile()
+		api := l.r.Client
+		l.r.APIReader = api
+		l.r.Client = interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*batchv1.JobList); ok {
+					return nil
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		br := l.reconcile()
+		if br.Status.FullRetrievalStartedAt == nil || br.Status.LastFullRetrieval != nil {
+			t.Errorf("a running full retrieval was given up: %+v", br.Status)
+		}
+	})
+
+	t.Run("a version without the field read its result", func(t *testing.T) {
+		br := forcedE4("read-by-older")
+		br.Annotations = nil
+		at := metav1.Now()
+		br.Status.FullRetrievalStartedAt = mtime(at.Add(-time.Minute))
+		br.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: at, TriggerSource: aretev1alpha1.TriggerSourceManual}
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, goodResult)
+		br = startLifecycle(t, br).reconcile()
+		wantCond(t, find(br, aretev1alpha1.ConditionFullRetrievalCompleted),
+			metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		if br.Status.FullRetrievalStartedAt != nil {
+			t.Error("the run still counts as unread")
+		}
+	})
+}
+
+// The request may only go once the status says that the run was started.
+func TestReconcile_ForcedE4RequestSurvivesAFailedStatusWrite(t *testing.T) {
+	l := startLifecycle(t, forcedE4("status-write-fails"))
+	api := l.r.Client
+	l.r.Client = interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return errors.New("the API server does not answer")
+		},
+	})
+	if _, err := l.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Name: l.name}}); err == nil {
+		t.Fatal("the status was written")
+	}
+	l.job(labelLevelE4)
+	l.r.Client = api
+	if br := l.get(); br.Annotations[aretev1alpha1.AnnotationForceE4] == "" {
+		t.Fatal("neither the status nor the annotation says that a full retrieval was wanted")
+	}
+
+	if br := l.reconcile(); br.Status.FullRetrievalStartedAt == nil {
+		t.Error("the running Job was not recorded")
+	}
+	l.finish(labelLevelE4, 1, "ERROR: failed to decrypt")
+	l.reconcile()
+	br := l.reconcile()
+	l.job(labelLevelE4) // not started again for the same request
+	if br.Status.LastForcedE4At == nil {
+		t.Error("the request was not recorded as honored")
 	}
 }

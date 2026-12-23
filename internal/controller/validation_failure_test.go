@@ -351,6 +351,7 @@ func TestLevels_JobCannotBeCreated(t *testing.T) {
 
 	t.Run("E4 requested without a storage class", func(t *testing.T) {
 		br := provenAt(time.Now().Add(-7 * time.Hour))
+		requestE4(br)
 		out := jobTestReconciler(t).processE4(ctx, br, true, true)
 		wantCond(t, out.notRun, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationSetupFailed)
 	})

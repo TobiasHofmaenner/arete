@@ -42,7 +42,7 @@ const labelLevelE3 = "e3"
 func (r *BackupRepositoryReconciler) listE3Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
-	return r.listValidationJobs(ctx, br, labelLevelE3)
+	return r.listValidationJobs(ctx, r.Client, br, labelLevelE3)
 }
 
 // e3JobName produces a deterministic name unique per (BR, time-bucket).

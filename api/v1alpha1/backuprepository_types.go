@@ -348,7 +348,8 @@ type GrowthStatus struct {
 // fail and a performance baseline. Throughput trended over time flags
 // backend or network degradation BEFORE it becomes a recovery emergency.
 type FullRetrievalStatus struct {
-	// completedAt is when the E4 Job finished (regardless of success).
+	// completedAt is when the E4 Job finished (regardless of success), or when
+	// it was created if its result was lost (reason ValidationResultLost).
 	CompletedAt metav1.Time `json:"completedAt"`
 
 	// durationSeconds is total wall time for the retrieval.
@@ -476,6 +477,11 @@ const (
 	ReasonValidationDeadlineExceeded = "ValidationDeadlineExceeded"
 	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
 	ReasonValidationInterrupted      = "ValidationInterrupted"
+
+	// ReasonValidationResultLost: a full retrieval was started, and its Job was
+	// gone before arete read the result. The run may have rejected the
+	// repository, so this replaces an earlier good result.
+	ReasonValidationResultLost = "ValidationResultLost"
 
 	// ReasonRepositoryLocked: the validator could not lock the repository,
 	// because another process held a lock for too long (restic only).
@@ -625,6 +631,13 @@ type BackupRepositoryStatus struct {
 	// until E4 has been enabled and run at least once.
 	// +optional
 	LastFullRetrieval *FullRetrievalStatus `json:"lastFullRetrieval,omitempty"`
+
+	// fullRetrievalStartedAt is when the E4 Job was created whose result arete
+	// has not read yet. Absent when there is none. If that Job disappears before
+	// its result was read, FullRetrievalCompleted becomes Unknown with reason
+	// ValidationResultLost.
+	// +optional
+	FullRetrievalStartedAt *metav1.Time `json:"fullRetrievalStartedAt,omitempty"`
 
 	// lastForceRevalidatedAt records the value of the
 	// `arete.io/force-revalidate` annotation that was most recently

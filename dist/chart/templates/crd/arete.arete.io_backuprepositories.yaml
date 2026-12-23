@@ -568,6 +568,14 @@ spec:
                   — the validator binary used at E2-E4 is always arete's pinned latest,
                   independent of detected version.
                 type: string
+              fullRetrievalStartedAt:
+                description: |-
+                  fullRetrievalStartedAt is when the E4 Job was created whose result arete
+                  has not read yet. Absent when there is none. If that Job disappears before
+                  its result was read, FullRetrievalCompleted becomes Unknown with reason
+                  ValidationResultLost.
+                format: date-time
+                type: string
               lastForceRevalidatedAt:
                 description: |-
                   lastForceRevalidatedAt records the value of the
@@ -602,8 +610,9 @@ spec:
                     format: int64
                     type: integer
                   completedAt:
-                    description: completedAt is when the E4 Job finished (regardless
-                      of success).
+                    description: |-
+                      completedAt is when the E4 Job finished (regardless of success), or when
+                      it was created if its result was lost (reason ValidationResultLost).
                     format: date-time
                     type: string
                   durationSeconds:

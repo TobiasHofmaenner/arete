@@ -521,12 +521,19 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 	interrupted := unknown(e2Only("interrupted", t0), aretev1alpha1.ReasonValidationOverdue)
 	interrupted.Status.VerifiedLastValidationAt = mtime(t1)
 
+	// A full retrieval, the first one, may have rejected the repository.
+	lost := unknown(e2Only("lost", t0), aretev1alpha1.ReasonValidationResultLost)
+	setCond(lost, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
+	setCond(lost, aretev1alpha1.ConditionFullRetrievalCompleted, condUnknown(aretev1alpha1.ReasonValidationResultLost, "x"))
+	lost.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: *mtime(t1)}
+
 	for name, br := range map[string]*aretev1alpha1.BackupRepository{
 		"expired":     unknown(e2Only("expired", t0), aretev1alpha1.ReasonValidationOverdue),
 		"interrupted": interrupted,
 		"not started": unknown(e2Only("blocked", t0), aretev1alpha1.ReasonValidationJobRefused),
 		"moved":       unknown(moved, aretev1alpha1.ReasonLocationChanged),
 		"pending":     pending,
+		"result lost": lost,
 	} {
 		t.Run(name+", no decision yet", func(t *testing.T) {
 			brc := decide(t, br.DeepCopy(), "")

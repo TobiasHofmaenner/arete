@@ -356,6 +356,10 @@ func (in *BackupRepositoryStatus) DeepCopyInto(out *BackupRepositoryStatus) {
 		*out = new(FullRetrievalStatus)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.FullRetrievalStartedAt != nil {
+		in, out := &in.FullRetrievalStartedAt, &out.FullRetrievalStartedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.LastForceRevalidatedAt != nil {
 		in, out := &in.LastForceRevalidatedAt, &out.LastForceRevalidatedAt
 		*out = (*in).DeepCopy()

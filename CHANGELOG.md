@@ -38,6 +38,8 @@ of the GitHub release.
   `verifiedLastSuccessfulFullRetrievalAt`: when each level last proved the
   repository good. The existing `verifiedLast*` fields hold the last run,
   whatever its outcome.
+- `status.fullRetrievalStartedAt`: when the full retrieval was started whose
+  result has not been read yet.
 - `status.locationChangedAt`: when the spec last began to point at another
   repository.
 - Kubernetes Events when health or a validation level changes, and when the
@@ -189,6 +191,12 @@ of the GitHub release.
 - A sampled retrieval (E3) of a wal-g repository no longer rejects it because
   retention deleted a sampled WAL segment that no base backup needs. The run gives
   no answer (`SampledSegmentDeleted`) and the next one draws a new sample.
+- The result of a full retrieval started with `arete.io/force-e4` could vanish: if
+  the controller did not run during the ten minutes in which Kubernetes keeps the
+  finished Job, the condition was removed and `Healthy` was `True`, even if the
+  backup had been rejected. The condition is now `Unknown` with the reason
+  `ValidationResultLost`. The annotation is removed only after the started run was
+  recorded in the status.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
 

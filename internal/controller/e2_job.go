@@ -53,14 +53,14 @@ const (
 // deleted and re-created under the same name must not inherit the Jobs of
 // its predecessor.
 func (r *BackupRepositoryReconciler) listValidationJobs(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, level string,
+	ctx context.Context, reader client.Reader, br *aretev1alpha1.BackupRepository, level string,
 ) ([]batchv1.Job, error) {
 	selector := client.MatchingLabels{labelOwnerName: br.Name}
 	if level != "" {
 		selector[labelLevel] = level
 	}
 	var jobs batchv1.JobList
-	if err := r.List(ctx, &jobs,
+	if err := reader.List(ctx, &jobs,
 		client.InNamespace(br.Spec.S3.CredentialsSecret.Namespace), selector,
 	); err != nil {
 		return nil, err
@@ -81,7 +81,7 @@ func (r *BackupRepositoryReconciler) listValidationJobs(
 func (r *BackupRepositoryReconciler) validationJobInFlight(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) (bool, error) {
-	jobs, err := r.listValidationJobs(ctx, br, "")
+	jobs, err := r.listValidationJobs(ctx, r.Client, br, "")
 	if err != nil {
 		return false, err
 	}
@@ -93,7 +93,7 @@ func (r *BackupRepositoryReconciler) validationJobInFlight(
 func (r *BackupRepositoryReconciler) listE2Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
-	return r.listValidationJobs(ctx, br, labelLevelE2)
+	return r.listValidationJobs(ctx, r.Client, br, labelLevelE2)
 }
 
 // jobInFlight reports whether a Job has neither completed nor failed

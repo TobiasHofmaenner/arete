@@ -338,6 +338,15 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	// The status holds the started run now, so the request is no longer needed.
+	// Removing it earlier would lose both if the status could not be written. If
+	// this fails, the annotation stays and is honored by the result of the run.
+	if e4.startedByForce {
+		if err := r.clearForceE4Annotation(ctx, &br); err != nil {
+			log.Error(err, "clear force-e4 annotation")
+		}
+	}
+
 	publishWaits(&br, map[string]*validationWait{
 		labelLevelE2: e2.wait, labelLevelE3: e3.wait, labelLevelE4: e4.wait,
 	})
@@ -539,8 +548,7 @@ func parseForceTimestamp(s string) (time.Time, bool) {
 // clearForceE4Annotation removes the arete.io/force-e4 annotation
 // from the BR after the corresponding Job has been spawned. Best
 // effort: failure is logged at the call site but doesn't abort the
-// reconcile (the annotation will linger and be re-honored on the
-// next cycle — at worst a duplicate Job runs).
+// reconcile.
 func (r *BackupRepositoryReconciler) clearForceE4Annotation(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) error {
@@ -722,6 +730,11 @@ type e2Outcome struct {
 type e4Outcome struct {
 	levelOutcome
 	stats *aretev1alpha1.FullRetrievalStatus
+	// unread is when the Job was created whose result has not been read, nil
+	// if there is none (status.fullRetrievalStartedAt).
+	unread *metav1.Time
+	// startedByForce: a Job was created for the arete.io/force-e4 annotation.
+	startedByForce bool
 }
 
 // readJobs learns from a level's Jobs what happened since the last
@@ -763,6 +776,7 @@ func (r *BackupRepositoryReconciler) readJobs(
 		default:
 			// Not a run: nothing was validated and nothing was read from the
 			// store. The level stays due, and starts again once this Job is gone.
+			out.finishedJob = latest
 			if failure.why.reason != "" && !out.jobActive {
 				out.notRun = r.noAnswerCondition(ctx, br, l, failure.why)
 			}
@@ -879,15 +893,17 @@ func (r *BackupRepositoryReconciler) ingestE3Result(
 	)
 }
 
-// processE4 mirrors processE3 for full retrieval. Skipped entirely when
-// fullRetrievalInterval is nil. Uses LastFullRetrieval.CompletedAt as
-// both the "we already ingested this Job" marker and the "due for
-// another run" anchor — no separate VerifiedLastFullRetrievalAt field.
+// processE4 mirrors processE3 for full retrieval. Without
+// fullRetrievalInterval it starts a Job only for the force annotation. Uses
+// LastFullRetrieval.CompletedAt as both the "we already ingested this Job"
+// marker and the "due for another run" anchor, there is no separate
+// VerifiedLastFullRetrievalAt field.
 func (r *BackupRepositoryReconciler) processE4(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, forceNeeded, allowSpawn bool,
 ) e4Outcome {
 	log := logf.FromContext(ctx)
-	out := e4Outcome{}
+	started := br.Status.FullRetrievalStartedAt
+	out := e4Outcome{unread: started}
 	l := e4Level(br)
 
 	jobs, err := r.listE4Jobs(ctx, br)
@@ -896,7 +912,11 @@ func (r *BackupRepositoryReconciler) processE4(
 		return out
 	}
 
-	jobs = jobsAtCurrentLocation(br, jobs)
+	// A version of arete that does not know the field can have read the result.
+	if len(jobs) == 0 && started != nil && !levelVerifiedAfter(l.lastRun, started.Time) {
+		out = lostFullRetrieval(br, l, *started)
+		l.lastRun = started
+	}
 
 	// Ingest any completed Job result unconditionally — even if neither
 	// schedule nor force is active right now, a Job that completed under
@@ -909,7 +929,7 @@ func (r *BackupRepositoryReconciler) processE4(
 		out.stats = stats
 		return cond
 	})
-	if out.finishedJob != nil {
+	if out.finishedJob != nil && out.completedResult != nil {
 		if out.stats == nil {
 			// The Job ended without a STATS line: killed at its deadline,
 			// evicted, or it crashed. Record that a run finished anyway.
@@ -920,39 +940,32 @@ func (r *BackupRepositoryReconciler) processE4(
 		}
 		out.stats.CompletedAt = metav1.NewTime(*out.completedAt)
 	}
-
-	// Spawn gate: only spawn a new Job when E4 is enabled — either via
-	// schedule (interval set) or via active force annotation.
-	if br.Spec.FullRetrievalInterval == nil && !forceNeeded {
-		out.idle = !out.jobActive
-		return out
+	if len(jobs) == 0 || out.finishedJob != nil {
+		out.unread = nil
+	}
+	if active := firstActiveJob(jobs); active != nil {
+		out.unread = &active.CreationTimestamp
 	}
 
+	// Spawn a new Job if E4 is due by its interval, or if the force annotation
+	// asks for a run that has not been read just above.
 	now := time.Now()
 	l = l.afterJobs(jobs)
+	forcedAt, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
+	forceNeeded = forceNeeded && !levelVerifiedAfter(l.lastRun, forcedAt)
 	wanted := l.due(now) || forceNeeded
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		forcedAt, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
 		since := waitingSince(br, l, forcedAt, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
-			_, err := r.spawnE4Job(ctx, br, forceNeeded)
+			job, err := r.spawnE4Job(ctx, br, forceNeeded)
+			if err == nil {
+				// The label on the Job says that this run was forced. Reconcile
+				// removes the annotation once the started run is in the status.
+				out.unread, out.startedByForce = &job.CreationTimestamp, forceNeeded
+			}
 			return err
 		})
-		if out.jobActive {
-			// Forced spawns: clear the annotation on the BR right after
-			// the Job exists. Flux SSA's metadata reconciliation tends
-			// to drop the annotation between spawn and ingest otherwise
-			// (caught 2026-05-17 — long-running E4 + 10m Flux interval
-			// = annotation cleared mid-Job, status.lastForcedE4At never
-			// updated). The Job's trigger-source label preserves the
-			// 'this was forced' fact for the eventual ingest.
-			if forceNeeded {
-				if err := r.clearForceE4Annotation(ctx, br); err != nil {
-					log.Error(err, "clear force-e4 annotation")
-				}
-			}
-		}
 	}
 
 	return out
@@ -1152,6 +1165,7 @@ func (r *BackupRepositoryReconciler) applyStatus(
 		st.LastFullRetrieval = e4.stats
 	}
 	recordSuccess(&st.VerifiedLastSuccessfulFullRetrievalAt, e4.levelOutcome)
+	st.FullRetrievalStartedAt = e4.unread
 
 	metadataValid := settleLevel(br, e2Level(br), e2.levelOutcome, now.Time)
 	sampledIntegrityValid := settleLevel(br, e3Level(br), e3, now.Time)
@@ -1322,7 +1336,8 @@ func (r *BackupRepositoryReconciler) applyConditions(
 	// `kubectl get br` (silent success).
 	e4Meaningful := br.Spec.FullRetrievalInterval != nil ||
 		in.fullRetrievalCompleted != nil ||
-		in.e4JobActive
+		in.e4JobActive ||
+		br.Status.FullRetrievalStartedAt != nil // finished, but not readable yet
 	if e4Meaningful {
 		switch {
 		case in.fullRetrievalCompleted != nil:
