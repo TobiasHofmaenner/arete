@@ -73,11 +73,12 @@ func notNew(format string, args ...any) *emptyRefusal {
 //
 // The time of the last backup alone does not say that: after a change of the
 // location it still is the one of the old location until the new one was read.
-// BackupCurrent is True or False only for an answer the store gave.
+// BackupCurrent is True or False only for an answer the store gave, and so is
+// the reason that the backup is dated in the future.
 func backupSeen(br *aretev1alpha1.BackupRepository) bool {
 	current := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionBackupCurrent)
-	return br.Status.ObservedLocation != "" && br.Status.ClaimedLastSuccessfulBackup != nil &&
-		current != nil && current.Status != metav1.ConditionUnknown
+	return br.Status.ObservedLocation != "" && br.Status.ClaimedLastSuccessfulBackup != nil && current != nil &&
+		(current.Status != metav1.ConditionUnknown || current.Reason == aretev1alpha1.ReasonBackupTimeInFuture)
 }
 
 // emptyRefusedByStatus returns why a status that shows no backup and no
