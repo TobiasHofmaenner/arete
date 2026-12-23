@@ -1435,7 +1435,11 @@ func backupCurrentCondition(
 		return condUnknown(aretev1alpha1.ReasonBackupStateUnreadable,
 			"could not determine the latest backup: "+p.BackupStateErr.Error())
 	}
-	return computeBackupCurrent(br, now)
+	c := computeBackupCurrent(br, now)
+	if p.IgnoredBackup != "" {
+		c.Message += "; " + p.IgnoredBackup
+	}
+	return c
 }
 
 // computeSizeWithinBudget returns SizeWithinBudget True/False/Unknown:
@@ -1466,8 +1470,9 @@ func computeSizeWithinBudget(br *aretev1alpha1.BackupRepository) *metav1.Conditi
 // computeBackupCurrent applies the lag check: True iff
 // claimedLastSuccessfulBackup is within spec.maxBackupLag of now.
 // False with RepositoryEmpty if no backup has been detected at all.
-// Unknown if its time lies in the future: such a backup would stay "current"
-// until then, however long ago it was made.
+// Unknown if its time lies in the future, which is so only if there is no
+// other backup (see byAge): it would stay "current" until then, however long
+// ago it was made.
 func computeBackupCurrent(br *aretev1alpha1.BackupRepository, now time.Time) *metav1.Condition {
 	last := br.Status.ClaimedLastSuccessfulBackup
 	if last == nil {

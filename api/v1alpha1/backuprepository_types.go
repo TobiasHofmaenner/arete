@@ -446,7 +446,8 @@ const (
 	// RepositoryEmpty means the store answered and there is no backup. It is
 	// never used when the answer could not be obtained: that is
 	// BackupStateUnreadable (or FormatNotImplemented), reported as Unknown.
-	// BackupTimeInFuture is Unknown as well: the age cannot be told.
+	// BackupTimeInFuture is Unknown as well: the store dates every backup in the
+	// future, so the age cannot be told.
 	ReasonRepositoryEmpty       = "RepositoryEmpty"
 	ReasonBackupStateUnreadable = "BackupStateUnreadable"
 	ReasonBackupTimeInFuture    = "BackupTimeInFuture"

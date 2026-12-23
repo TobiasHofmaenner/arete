@@ -23,6 +23,7 @@ import (
 	"io"
 	"iter"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,6 +100,14 @@ type probeResult struct {
 	LastSuccessfulBackup *metav1.Time
 	LatestBackup         *aretev1alpha1.LatestBackupStatus // wal-g only at E1; nil for restic
 
+	// BackupListed says that the store lists a finished backup, also when
+	// BackupStateErr says that nothing more could be found out about it.
+	BackupListed bool
+
+	// IgnoredBackup says which backup does not count because it is dated in the
+	// future (see byAge), "" if there is none.
+	IgnoredBackup string
+
 	// NewestWALSegment and BackupComplete exist for wal-g only and are filled
 	// in by probeWalg, not by probeRepository.
 	NewestWALSegment *aretev1alpha1.WALSegmentStatus
@@ -173,12 +182,7 @@ func probeRepository(
 	// Phase 3: format-aware sentinel parse. wal-g returns full latestBackup
 	// (sentinel is plaintext); restic returns only the timestamp (everything
 	// else needs decryption — that's E2's job).
-	format, version, lastSuccess, latest, stateErr := detectFormatAndTimestamp(ctx, client, spec)
-	result.DetectedFormat = format
-	result.DetectedVersion = version
-	result.LastSuccessfulBackup = lastSuccess
-	result.LatestBackup = latest
-	result.BackupStateErr = stateErr
+	result.BackupStateErr = readBackupState(ctx, client, spec, &result)
 
 	return result
 }
@@ -332,10 +336,10 @@ func classifyS3Error(err error) (string, string) {
 	return aretev1alpha1.ReasonS3Unreachable, err.Error()
 }
 
-// detectFormatAndTimestamp does a format-specific lookup. Returns the
-// detected format + version, the most recent successful backup's
-// timestamp (drives BackupCurrent), and — for formats whose E1 can
-// produce it — the full LatestBackup struct.
+// readBackupState does a format-specific lookup. It sets the detected format +
+// version, the most recent successful backup's timestamp (drives
+// BackupCurrent) and, for formats whose E1 can produce it, the full
+// LatestBackup struct.
 //
 // Per-format ownership of claimedLatestBackup:
 //   - wal-g: E1 owns it (sentinel is plaintext)
@@ -344,26 +348,45 @@ func classifyS3Error(err error) (string, string) {
 //
 // The returned error is non-nil when the lookup could not be completed. A nil
 // timestamp with a nil error means the store answered and holds no backup.
-func detectFormatAndTimestamp(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (
-	format string, version string,
-	lastSuccess *metav1.Time, latest *aretev1alpha1.LatestBackupStatus, err error,
-) {
+func readBackupState(
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
 	switch spec.Format {
 	case aretev1alpha1.BackupFormatWalg:
-		v, t, l, err := readWalgSentinel(ctx, client, spec)
-		return "walg", v, t, l, err
+		out.DetectedFormat = "walg"
+		return readWalgSentinel(ctx, client, spec, out)
 	case aretev1alpha1.BackupFormatRestic:
-		// detectedVersion stays empty for restic at E1 — restic encrypts
+		// DetectedVersion stays empty for restic at E1: restic encrypts
 		// the config file, so version determination requires E2.
 		// LatestBackup nil here; E2 populates it from `restic snapshots`.
-		t, err := readResticLatestSnapshotTime(ctx, client, spec)
-		return "restic", "", t, nil, err
+		out.DetectedFormat = "restic"
+		return readResticLatestSnapshotTime(ctx, client, spec, out)
 	case aretev1alpha1.BackupFormatBarman:
-		return "barman", "", nil, nil, errFormatNotImplemented
+		out.DetectedFormat = "barman"
 	}
-	return "", "", nil, nil, errFormatNotImplemented
+	return errFormatNotImplemented
+}
+
+// byAge sorts backups by the time at which the store received them: the newest
+// first, and those dated in the future behind all others. How old such a backup
+// is cannot be told, and it would hide every later one until that date.
+func byAge(a, b, now time.Time) int {
+	switch aheadA, aheadB := forceTimestampInFuture(a, now), forceTimestampInFuture(b, now); {
+	case aheadA && !aheadB:
+		return 1
+	case aheadB && !aheadA:
+		return -1
+	}
+	return b.Compare(a)
+}
+
+// ignoredBackup describes the backup with the latest date if it is not the one
+// that counts.
+func ignoredBackup(kind, name string, latest, counts time.Time) string {
+	if !latest.After(counts) {
+		return ""
+	}
+	return fmt.Sprintf("%s %s is ignored, because it is dated %s, which is in the future", kind, name, stamp(latest))
 }
 
 // errFormatNotImplemented marks a format the API accepts but arete cannot
@@ -398,18 +421,18 @@ type walgSentinel struct {
 }
 
 // readWalgSentinel parses the most-recent backup_stop_sentinel.json under
-// <prefix>/basebackups_005/ to extract:
+// <prefix>/basebackups_005/ (see byAge) to extract:
 //   - detected version string (sentinel-vN/pg-X.Y.Z)
 //   - claimedLastSuccessfulBackup timestamp (load-bearing for BackupCurrent)
 //   - full claimedLatestBackup struct (name from filename, size + time
 //     from sentinel JSON)
 //
-// No sentinel at all is not an error: it returns nil values and a nil error
-// (the repository holds no completed base backup). A listing that fails, or a
-// sentinel that cannot be fetched or parsed, returns an error.
+// No sentinel at all is not an error: it leaves nil values and returns a nil
+// error (the repository holds no completed base backup). A listing that fails,
+// or a sentinel that cannot be fetched or parsed, returns an error.
 func readWalgSentinel(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (string, *metav1.Time, *aretev1alpha1.LatestBackupStatus, error) {
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
 	// wal-g writes one sentinel per base backup at the top of
 	// `<prefix>/basebackups_005/`, next to the per-backup directories.
 	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
@@ -417,37 +440,39 @@ func readWalgSentinel(
 
 	store := newWalgStore(client, spec)
 	backups, err := store.backups(listCtx)
-	if err != nil {
-		return "", nil, nil, err
+	if err != nil || len(backups) == 0 {
+		return err
 	}
-	if len(backups) == 0 {
-		return "", nil, nil, nil
-	}
+	out.BackupListed = true
 	newest := backups[0]
 	var s walgSentinel
 	if err := store.sentinel(ctx, newest.name, &s); err != nil {
-		return "", nil, nil, err
+		return err
 	}
 
-	version := fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
+	out.DetectedVersion = fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
 	createdAt := parseWalgTime(s.FinishTime, newest.completed)
 	// wal-g uploads the sentinel after the backup has finished. A later finish
 	// time comes from a wrong clock on the database host.
 	if newest.completed.Before(createdAt) {
 		createdAt = newest.completed
 	}
-	ts := metav1.NewTime(createdAt)
+	out.LastSuccessfulBackup = new(metav1.NewTime(createdAt))
 
 	latest := &aretev1alpha1.LatestBackupStatus{
 		Name:      newest.name,
-		CreatedAt: ts,
+		CreatedAt: *out.LastSuccessfulBackup,
 		SizeBytes: *resource.NewQuantity(s.CompressedSize, resource.BinarySI),
 	}
 	if s.UncompressedSize > 0 {
 		uq := resource.NewQuantity(s.UncompressedSize, resource.BinarySI)
 		latest.UncompressedSizeBytes = uq
 	}
-	return version, &ts, latest, nil
+	out.LatestBackup = latest
+
+	last := slices.MaxFunc(backups, func(a, b walgBackup) int { return a.completed.Compare(b.completed) })
+	out.IgnoredBackup = ignoredBackup("base backup", last.name, last.completed, newest.completed)
+	return nil
 }
 
 // parseWalgTime parses wal-g's time format (RFC3339-ish with microseconds)
@@ -482,9 +507,9 @@ func formatPgVersion(v int) string {
 
 // --- restic ---
 
-// readResticLatestSnapshotTime enumerates <prefix>/snapshots/ and returns
-// the LastModified of the most recent snapshot file — the load-bearing
-// timestamp for BackupCurrent.
+// readResticLatestSnapshotTime enumerates <prefix>/snapshots/ and reads
+// the LastModified of the most recent snapshot file (see byAge), the
+// load-bearing timestamp for BackupCurrent.
 //
 // IMPORTANT: restic encrypts EVERYTHING in the repo, including config and
 // snapshot contents. We can't determine the restic format version, the
@@ -494,33 +519,38 @@ func formatPgVersion(v int) string {
 // Snapshot file LastModified is reliable — restic creates one file per
 // snapshot and never rewrites them.
 //
-// An empty snapshots/ directory returns (nil, nil). A listing that fails
-// returns an error, so "could not list" is never mistaken for "no snapshots".
+// An empty snapshots/ directory leaves no timestamp and returns no error. A
+// listing that fails returns an error, so "could not list" is never mistaken
+// for "no snapshots".
 func readResticLatestSnapshotTime(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (*metav1.Time, error) {
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
 	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
-	var newest time.Time
-	count := 0
+	now := time.Now()
+	dir := spec.S3.Prefix + "/snapshots/"
+	var newest, last minio.ObjectInfo // the one that counts, and the one with the latest date
 	for obj, err := range listObjects(listCtx, client, spec.S3.Bucket, minio.ListObjectsOptions{
-		Prefix:    spec.S3.Prefix + "/snapshots/",
+		Prefix:    dir,
 		Recursive: false,
 	}) {
 		if err != nil {
-			return nil, fmt.Errorf("list %s/snapshots/: %w", spec.S3.Prefix, err)
+			return fmt.Errorf("list %s: %w", dir, err)
 		}
-		count++
-		if obj.LastModified.After(newest) {
-			newest = obj.LastModified
+		if !out.BackupListed || byAge(obj.LastModified, newest.LastModified, now) < 0 {
+			newest = obj
 		}
+		if obj.LastModified.After(last.LastModified) {
+			last = obj
+		}
+		out.BackupListed = true
 	}
-	if count == 0 {
-		return nil, nil
+	if out.BackupListed {
+		out.LastSuccessfulBackup = new(metav1.NewTime(newest.LastModified))
+		out.IgnoredBackup = ignoredBackup("snapshot", strings.TrimPrefix(last.Key, dir), last.LastModified, newest.LastModified)
 	}
-	t := metav1.NewTime(newest)
-	return &t, nil
+	return nil
 }
 
 // ----- reading with a limit -----

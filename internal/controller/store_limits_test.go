@@ -279,8 +279,10 @@ func TestResticSnapshots_InterruptedIsAnError(t *testing.T) {
 	for range 200 {
 		ctx, cancel := context.WithCancel(t.Context())
 		time.AfterFunc(time.Duration(rand.IntN(3000))*time.Microsecond, cancel)
-		at, err := readResticLatestSnapshotTime(ctx, client, spec)
+		var p probeResult
+		err := readResticLatestSnapshotTime(ctx, client, spec, &p)
 		cancel()
+		at := p.LastSuccessfulBackup
 		if err != nil {
 			interrupted++
 		} else if at == nil || !at.Time.Equal(newest) {

@@ -169,8 +169,10 @@ of the GitHub release.
 - A store that stops answering is reported within one probe. A listing or a
   download ends when nothing arrives for two minutes, and small requests end after
   30 seconds in all. Every reconcile has a time limit.
-- `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture` when the store
-  dates the newest backup more than five minutes ahead. It was `True`.
+- A backup that the store dates more than five minutes ahead is ignored if there
+  is another one, and the message of `BackupCurrent` names it. If there is no
+  other, `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture`. It was
+  `True` until that date, however old the last backup was.
 - The messages of the API server and the field descriptions give the limits of
   intervals in hours and say that there is no unit for days. The limits are the
   same.

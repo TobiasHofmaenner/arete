@@ -155,9 +155,11 @@ type walgBackup struct {
 	completed time.Time // when the store received the sentinel
 }
 
-// backups lists the finished base backups, newest first. "Newest" is the
-// sentinel uploaded last, which is what wal-g restores as LATEST. Marking a
-// backup permanent does not rewrite its sentinel and so does not reorder them.
+// backups lists the finished base backups in the order of byAge, newest first.
+// "Newest" is the sentinel uploaded last, which is what wal-g restores as
+// LATEST. The exception is a sentinel dated in the future, which wal-g takes
+// for LATEST and byAge puts last. Marking a backup permanent does not rewrite
+// its sentinel and so does not reorder them.
 func (s walgStore) backups(ctx context.Context) ([]walgBackup, error) {
 	var found []walgBackup
 	err := s.list(ctx, walgBackupDir, "", func(name string, obj minio.ObjectInfo) {
@@ -168,8 +170,9 @@ func (s walgStore) backups(ctx context.Context) ([]walgBackup, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now()
 	slices.SortFunc(found, func(a, b walgBackup) int {
-		return cmp.Or(b.completed.Compare(a.completed), cmp.Compare(b.name, a.name))
+		return cmp.Or(byAge(a.completed, b.completed, now), cmp.Compare(b.name, a.name))
 	})
 	return found, nil
 }

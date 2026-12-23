@@ -43,13 +43,21 @@ var (
 
 const testPrefix = "tenant/files"
 
+// readState runs the format-specific part of a probe.
+func readState(f *fakeS3, t *testing.T, prefix string, format aretev1alpha1.BackupFormat) (probeResult, error) {
+	t.Helper()
+	var p probeResult
+	err := readBackupState(t.Context(), f.client(t), f.spec(prefix, format), &p)
+	return p, err
+}
+
 func TestResticLatestSnapshot_EmptyIsNotAnError(t *testing.T) {
 	f := newFakeS3(t)
 	// A repository that exists but has no snapshot yet.
 	f.put(testPrefix+"/config", "x", t0)
 
-	got, err := readResticLatestSnapshotTime(context.Background(), f.client(t),
-		f.spec(testPrefix, aretev1alpha1.BackupFormatRestic))
+	p, err := readState(f, t, testPrefix, aretev1alpha1.BackupFormatRestic)
+	got := p.LastSuccessfulBackup
 	if err != nil {
 		t.Fatalf("an empty snapshots/ directory must not be an error, got %v", err)
 	}
@@ -66,8 +74,8 @@ func TestResticLatestSnapshot_NewestWins(t *testing.T) {
 	// Lock files are newer than every snapshot and must not count.
 	f.put(testPrefix+"/locks/zzz", "x", t2.Add(time.Hour))
 
-	got, err := readResticLatestSnapshotTime(context.Background(), f.client(t),
-		f.spec(testPrefix, aretev1alpha1.BackupFormatRestic))
+	p, err := readState(f, t, testPrefix, aretev1alpha1.BackupFormatRestic)
+	got := p.LastSuccessfulBackup
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +89,8 @@ func TestResticLatestSnapshot_ListFailureIsAnError(t *testing.T) {
 	f.put(testPrefix+"/snapshots/aaa", "x", t1)
 	f.listErr[testPrefix+"/snapshots/"] = "AccessDenied"
 
-	got, err := readResticLatestSnapshotTime(context.Background(), f.client(t),
-		f.spec(testPrefix, aretev1alpha1.BackupFormatRestic))
+	p, err := readState(f, t, testPrefix, aretev1alpha1.BackupFormatRestic)
+	got := p.LastSuccessfulBackup
 	if err == nil {
 		t.Fatal("a failed listing must be reported as an error, not as 'no snapshots'")
 	}
@@ -102,13 +110,13 @@ func TestWalgSentinel_NoneIsNotAnError(t *testing.T) {
 	// WAL is being archived but no base backup has completed.
 	f.put(walgPrefix+"/wal_005/000000010000000000000001.lz4", "x", t0)
 
-	version, ts, latest, err := readWalgSentinel(context.Background(), f.client(t),
-		f.spec(walgPrefix, aretev1alpha1.BackupFormatWalg))
+	p, err := readState(f, t, walgPrefix, aretev1alpha1.BackupFormatWalg)
+	version, ts, latest := p.DetectedVersion, p.LastSuccessfulBackup, p.LatestBackup
 	if err != nil {
 		t.Fatalf("no sentinel must not be an error, got %v", err)
 	}
-	if version != "" || ts != nil || latest != nil {
-		t.Fatalf("expected empty result, got %q %v %v", version, ts, latest)
+	if version != "" || ts != nil || latest != nil || p.BackupListed {
+		t.Fatalf("expected empty result, got %q %v %v (listed: %v)", version, ts, latest, p.BackupListed)
 	}
 }
 
@@ -121,8 +129,8 @@ func TestWalgSentinel_ParsesTheNewest(t *testing.T) {
 	// Per-backup data lives in a subdirectory and must not be mistaken for a sentinel.
 	f.put(walgPrefix+"/basebackups_005/base_000000010000000000000009/tar_partitions/part_1.tar.lz4", "x", t2)
 
-	version, ts, latest, err := readWalgSentinel(context.Background(), f.client(t),
-		f.spec(walgPrefix, aretev1alpha1.BackupFormatWalg))
+	p, err := readState(f, t, walgPrefix, aretev1alpha1.BackupFormatWalg)
+	version, ts, latest := p.DetectedVersion, p.LastSuccessfulBackup, p.LatestBackup
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +174,9 @@ func TestWalgSentinel_FinishTimeInTheFuture(t *testing.T) {
 
 func TestWalgSentinel_FailuresAreErrors(t *testing.T) {
 	key := walgPrefix + "/basebackups_005/base_000000010000000000000004_backup_stop_sentinel.json"
+	const denied = "listing denied"
 	cases := map[string]func(f *fakeS3){
-		"listing denied": func(f *fakeS3) {
+		denied: func(f *fakeS3) {
 			f.put(key, validSentinel, t0)
 			f.listErr[walgPrefix+"/basebackups_005/"] = "AccessDenied"
 		},
@@ -183,27 +192,107 @@ func TestWalgSentinel_FailuresAreErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeS3(t)
 			setup(f)
-			_, ts, latest, err := readWalgSentinel(context.Background(), f.client(t),
-				f.spec(walgPrefix, aretev1alpha1.BackupFormatWalg))
+			p, err := readState(f, t, walgPrefix, aretev1alpha1.BackupFormatWalg)
 			if err == nil {
 				t.Fatal("expected an error: this must not look like a repository without backups")
 			}
-			if ts != nil || latest != nil {
-				t.Fatalf("expected no result alongside the error, got %v %v", ts, latest)
+			if p.LastSuccessfulBackup != nil || p.LatestBackup != nil {
+				t.Fatalf("expected no result alongside the error, got %v %v", p.LastSuccessfulBackup, p.LatestBackup)
+			}
+			if p.BackupListed != (name != denied) {
+				t.Errorf("listed = %v: a backup that cannot be read exists all the same", p.BackupListed)
 			}
 		})
 	}
 }
 
+// A backup that is dated in the future because a clock was wrong once would
+// hide every later one until that date.
+func TestProbe_BackupDatedInTheFuture(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ahead, older, recent := now.Add(300*24*time.Hour), now.Add(-30*time.Hour), now.Add(-time.Hour)
+	restic := func(f *fakeS3, id string, at time.Time) string {
+		f.put(testPrefix+"/snapshots/"+id, "x", at)
+		return "snapshot " + id
+	}
+	walg := func(f *fakeS3, id string, at time.Time) string {
+		n := map[string]uint64{"aaa": 5, "bbb": 8, "ccc": 11}[id]
+		return "base backup " + walgRepo{f, t}.backup(1, n, n+1, at, "")
+	}
+	for format, tc := range map[aretev1alpha1.BackupFormat]struct {
+		prefix string
+		add    func(f *fakeS3, id string, at time.Time) string
+	}{
+		aretev1alpha1.BackupFormatRestic: {testPrefix, restic},
+		aretev1alpha1.BackupFormatWalg:   {walgPrefix, walg},
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			f := newFakeS3(t)
+			br := testRepository(nil)
+			br.Spec.S3 = f.spec(tc.prefix, format).S3
+			br.Spec.Format = format
+			probe := func(want time.Time) *metav1.Condition {
+				t.Helper()
+				p := probeRepository(t.Context(), br.Spec, fakeCreds)
+				if p.LastSuccessfulBackup == nil || !p.LastSuccessfulBackup.Time.Equal(want) {
+					t.Fatalf("last backup = %v, want %s", p.LastSuccessfulBackup, want)
+				}
+				applyProbeToStatus(&br.Status, p)
+				return backupCurrentCondition(br, p, now)
+			}
+
+			// There is no other.
+			tc.add(f, "bbb", ahead)
+			c := probe(ahead)
+			wantCond(t, c, metav1.ConditionUnknown, aretev1alpha1.ReasonBackupTimeInFuture)
+			if strings.Contains(c.Message, "ignored") {
+				t.Errorf("message = %q", c.Message)
+			}
+
+			// Another one counts, whether it is good news or not.
+			ignored := tc.add(f, "bbb", ahead) + " is ignored, because it is dated " + stamp(ahead)
+			tc.add(f, "ccc", older)
+			c = probe(older)
+			wantCond(t, c, metav1.ConditionFalse, aretev1alpha1.ReasonBackupLagExceeded)
+			if !strings.Contains(c.Message, ignored) {
+				t.Errorf("message = %q, want it to contain %q", c.Message, ignored)
+			}
+			tc.add(f, "aaa", recent)
+			c = probe(recent)
+			wantCond(t, c, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+			if !strings.Contains(c.Message, ignored) {
+				t.Errorf("message = %q, want it to contain %q", c.Message, ignored)
+			}
+
+			// Clocks are never exactly equal.
+			tc.add(f, "bbb", now.Add(2*time.Minute))
+			if c = probe(now.Add(2 * time.Minute)); c.Status != metav1.ConditionTrue || strings.Contains(c.Message, "ignored") {
+				t.Errorf("condition = %+v", c)
+			}
+		})
+	}
+}
+
+// The check of the newest base backup looks at the same one.
+func TestWalgCheck_BackupDatedInTheFuture(t *testing.T) {
+	w := newWalgRepo(t)
+	w.backup(1, 5, 7, time.Now().Add(300*24*time.Hour), "")
+	newest := w.backup(1, 18, 19, time.Now().Add(-2*time.Hour), "")
+	w.backup(1, 8, 9, time.Now().Add(-26*time.Hour), "")
+	w.wal(1, 5, 20, time.Now().Add(-2*time.Hour))
+	wantCheck(t, w.check(time.Now()), condIsTrue, aretev1alpha1.ReasonProbeSucceeded, "base backup "+newest)
+	w.remove(walgPrefix + "/basebackups_005/" + newest + "/tar_partitions/part_001")
+	wantCheck(t, w.check(time.Now()), condIsFalse, aretev1alpha1.ReasonBackupFilesMissing, "base backup "+newest)
+}
+
 func TestDetectFormat_UnimplementedFormatIsAnError(t *testing.T) {
 	f := newFakeS3(t)
-	_, _, ts, _, err := detectFormatAndTimestamp(context.Background(), f.client(t),
-		f.spec("tenant/pg", aretev1alpha1.BackupFormatBarman))
+	p, err := readState(f, t, "tenant/pg", aretev1alpha1.BackupFormatBarman)
 	if !errors.Is(err, errFormatNotImplemented) {
 		t.Fatalf("expected errFormatNotImplemented, got %v", err)
 	}
-	if ts != nil {
-		t.Fatalf("expected no timestamp, got %v", ts)
+	if p.LastSuccessfulBackup != nil {
+		t.Fatalf("expected no timestamp, got %v", p.LastSuccessfulBackup)
 	}
 }
 

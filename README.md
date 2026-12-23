@@ -121,6 +121,10 @@ Events are emitted on changes, not on every reconcile. `BackupRepository` is clu
 | `ValidationWithoutResult` | A run could not start or gave no answer, or the last good result of a level expired |
 | `LocationChanged` | The spec points at another repository |
 
+### Which backup counts as the newest
+
+`BackupCurrent`, and `BackupComplete` for wal-g, look at the backup that the store received last. A backup dated more than five minutes in the future, because a clock was wrong, would hide every later one until that date. It is ignored as long as there is another backup, and the message of `BackupCurrent` names it. If there is no other, `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture`. Delete such a wal-g backup once a newer one exists: `wal-g backup-fetch LATEST`, which E4 runs as well, still selects it.
+
 ### What the wal-g checks prove
 
 | Condition | True means | It does not prove |

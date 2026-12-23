@@ -436,6 +436,7 @@ func TestEmpty_RemembersABackup(t *testing.T) {
 	// BackupCurrent is Unknown for such a backup, but it exists.
 	t.Run("the clock of the store was ahead", func(t *testing.T) {
 		l := startLifecycle(t, newRepository("wiped"))
+		l.s3.remove("tenant/data/snapshots/")
 		l.s3.put("tenant/data/snapshots/bbb", "x", time.Now().Add(time.Hour))
 		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionBackupCurrent),
 			metav1.ConditionUnknown, aretev1alpha1.ReasonBackupTimeInFuture)
