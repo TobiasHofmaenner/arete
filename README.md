@@ -31,8 +31,9 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 Beyond per-level validation, arete:
 
 - **Provides a unified inventory and health overview** of every backup repository in the cluster — `kubectl get br` shows status of E2/E3/E4 explicitly per repo
-- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`
-- **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validation halt, and E4 throughput regression
+- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`, `arete_validation_waiting_since_timestamp_seconds`, `arete_validation_valid_until_timestamp_seconds`
+- **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validations that fail, expire or cannot run, and E4 throughput regression
+- **Emits Kubernetes Events** when the state of a repository changes
 - **Ships a Grafana dashboard** consuming all of the above
 - **Optionally drives downstream resources** via `BackupRepositoryConditional` — pick one of several manifests based on observed BR state (e.g., a Postgres cluster bootstraps via recovery vs initdb depending on whether backups exist)
 
@@ -58,6 +59,55 @@ Every status field is prefixed by what arete actually knows:
 - `verified*` — what arete proved by running a validator (E2 metadata parse, E3 sample fetch, E4 full retrieval)
 
 So consumers can tell what's authoritative vs. what's just claimed.
+
+For each validation level there are two times: when the last run finished, whatever its outcome, and when a run last proved the repository good.
+
+| Level | Last run | Last proven good |
+|---|---|---|
+| E2 | `verifiedLastValidationAt` | `verifiedLastSuccessfulValidationAt` |
+| E3 | `verifiedLastSampledRetrievalAt` | `verifiedLastSuccessfulSampledRetrievalAt` |
+| E4 | `lastFullRetrieval.completedAt` | `verifiedLastSuccessfulFullRetrievalAt` |
+
+### What a validation condition says
+
+`MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
+
+- **True**: a validator proved the repository good, and that proof has not expired.
+- **False**: a validator ran and rejected the repository. This stays until a later run accepts it. A later run that gives no answer is noted in the message; it does not replace the verdict.
+- **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
+
+| Reason (Unknown) | Meaning |
+|---|---|
+| `ValidationOverdue` | The last good result expired, no newer run finished |
+| `LocationChanged` | The spec points at another repository, which was not validated yet |
+| `ValidationJobRefused` | The API server did not accept the Job (quota, admission, missing namespace) |
+| `ValidationSetupFailed` | arete could not prepare the Job, for example because the spec lacks a setting |
+| `ValidatorImageMissing`, `FormatNotImplemented` | arete has no validator for this format |
+| `ValidatorPodMissing` | The Job exists but has no pod (quota, admission, missing service account) |
+| `ValidatorPodUnschedulable`, `ValidatorImagePullFailed`, `ValidatorConfigError`, `ValidatorVolumeUnavailable`, `ValidatorPodNotStarted` | The pod exists but the validator did not start |
+| `ValidationDeadlineExceeded`, `ValidatorOutOfMemory`, `ValidationInterrupted` | The validator was stopped before it could answer |
+| `ValidationPending` | A new run is in progress after an attempt without an answer |
+
+A refused Job is reported at once. A pod gets ten minutes to start before the condition changes, so a short wait for a node or an image does not show. The same applies to a pod that replaces an evicted one.
+
+A run that is due and waits for its turn (see [Validation Jobs](#validation-jobs)) changes nothing until the last result expires.
+
+**Expiry.** A good result expires when no newer one has replaced it after the level's interval, plus one `probeInterval`, two hours of waiting for its turn, and the deadline of the Job (30 minutes, one hour for E4). With `metadataValidationInterval: 6h` and `probeInterval: 10m` that is 8 h 40 min after the last success. The message then also says what the due run waits for. Without `fullRetrievalInterval`, a full retrieval is started by hand only and its result does not expire.
+
+**Location.** Results belong to the repository they were obtained from: format, endpoint, bucket and prefix. When one of these changes, arete drops the results of the old location, ignores validations of it that are still running, and validates the new one. `status.observedLocation` names the location the status describes.
+
+Messages from Kubernetes and from the validators are shortened, and values from the referenced Secrets are removed, before they are written to conditions, events or logs.
+
+### Events
+
+Events are emitted on changes, not on every reconcile. `BackupRepository` is cluster-scoped, so they are in the namespace `default`; `kubectl describe br` shows them.
+
+| Reason | When |
+|---|---|
+| `Healthy`, `Unhealthy`, `HealthUnknown` | `Healthy` changed to True, False or Unknown |
+| `ValidationFailed` | A validator rejected the repository (once per run) |
+| `ValidationWithoutResult` | A level lost its answer: could not run, was stopped, or expired |
+| `LocationChanged` | The spec points at another repository |
 
 ### Validator strategy: always latest, pinned per arete release
 
@@ -186,6 +236,8 @@ State derivation:
 - **`healthy`** — BR's `Healthy` rollup condition is True
 - **`degraded`** — anything else (broken, in-flight, never-validated)
 
+If a repository was proven good but that result expired, could not be renewed, or belongs to another location, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until a validation gives an answer. A decision made earlier stays as it is.
+
 Stickiness comes for free from the *target system's* immutability rules — e.g., cnpg's `bootstrap.*` field is immutable after Cluster creation, so a state flip after first materialization can't silently flip the bootstrap mode. Surfaced as `ChildApplied=False reason=ImmutableFieldRejected`.
 
 A `BackupRepository` may have zero, one, or many BRCs pointing at it. Repos without any consumer still get continuous validation.
@@ -215,7 +267,7 @@ Every reconcile cycle publishes:
 
 | Metric | Type | Purpose |
 |---|---|---|
-| `arete_validation_runs_total{br,format,level,result}` | Counter | Success/failure rate per layer |
+| `arete_validation_runs_total{br,format,level,result}` | Counter | Runs per layer and outcome: `success`, `failure` (rejected), `incomplete` (stopped before an answer) |
 | `arete_validation_duration_seconds{br,format,level}` | Histogram | Job-latency trending |
 | `arete_e4_throughput_bytes_per_sec{br,format}` | Gauge | RTO baseline |
 | `arete_e4_bytes_transferred{br,format}` | Gauge | Last full-retrieval volume |
@@ -225,10 +277,11 @@ Every reconcile cycle publishes:
 | `arete_inventory_timestamp_seconds{br,format}` | Gauge | When the inventory was taken (Unix time); 0 if there is none. `time() - x` is its age |
 | `arete_condition_state{br,format,condition}` | Gauge | 1 / 0 / -1 per condition (universal alert input) |
 | `arete_validation_waiting_since_timestamp_seconds{br,format,level,reason}` | Gauge | Since when a due validation has been waiting to start, and why. Absent when none waits |
+| `arete_validation_valid_until_timestamp_seconds{br,format,level}` | Gauge | When the last good result of a level expires; absent without one, and for an E4 without interval |
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 11 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validation halt, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
+- `PrometheusRule` with 12 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
 
 A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
 
@@ -236,21 +289,21 @@ A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `gra
 
 E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owned by the `BackupRepository`.
 
-**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). The number of running Jobs is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation waits, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
+**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). The number of running Jobs is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
 
 | Reason | Meaning |
 |---|---|
 | `LimitReached` | All slots are in use, the free ones belong to repositories that have waited longer, or the running Jobs could not be counted |
 | `RepositoryBusy` | Another validation of the same repository runs or comes first |
 | `ListingPending` | A sampled retrieval of a wal-g repository needs a [full listing](#full-listings), and other repositories are listed first or the last attempt failed |
-| `StartFailed` | The Job could not be created (quota, admission, missing image or incomplete spec); the controller log has the error |
+| `StartFailed` | The Job could not be created. The level's condition says why |
 | `CredentialsUnavailable` | The credentials Secret is missing or incomplete |
 
-The alert `AreteValidationWaiting` fires after two hours.
+The alert `AreteValidationWaiting` fires when a run has waited for its turn for two hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` and `CredentialsUnavailable` are reported by `AreteValidationWithoutResult` and `AreteRepositoryUnreachable`.
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 
-**Runs without a verdict.** A validator that is killed for its memory use, or stopped at the deadline of its Job (30 minutes, one hour for E4), has not judged the repository. The condition becomes `Unknown` with reason `ValidatorOutOfMemory` or `ValidationDeadlineExceeded`, or stays `False` if the last completed run had found a problem. A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+**Runs without an answer.** A validator that is killed for its memory use, or stopped at the deadline of its Job (30 minutes, one hour for E4), has not judged the repository, so the condition becomes `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
 
@@ -258,7 +311,7 @@ The alert `AreteValidationWaiting` fires after two hours.
 
 ## Permissions
 
-The controller's ClusterRole is generated from the code and holds only what the code uses. It can create Jobs, but not change or delete them, and it cannot create or delete its own custom resources. It may patch a `BackupRepository`, which it does only to remove the `arete.io/force-e4` annotation. Reading Secrets is needed for the credentials. Their content is read when needed and not cached: the controller keeps only their namespace and name in memory.
+The controller's ClusterRole is generated from the code and holds only what the code uses. It can create Jobs, but not change or delete them, and it cannot create or delete its own custom resources. It may patch a `BackupRepository`, which it does only to remove the `arete.io/force-e4` annotation. Reading Secrets is needed for the credentials. Their content is read when needed and not cached: the controller keeps only their namespace and name in memory. It emits Events, and it reads those of a validation Job and its pod, because some reasons why a validator does not start appear nowhere else.
 
 `BackupRepositoryConditional` applies manifests of any kind, which needs additional rights. The chart adds one cluster-wide rule per entry in `backupRepositoryConditional.childResourceTargets`. Anyone who may create a `BackupRepositoryConditional` and a ConfigMap in a namespace can have the controller create objects of these kinds in that namespace, so list only the kinds you use.
 
@@ -282,13 +335,13 @@ Annotate a `BackupRepository` to trigger a one-shot E4 (full retrieval) Job, byp
 kubectl annotate br my-repo arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 ```
 
-The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, the spawn is refused loudly in the controller log and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
+The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` becomes Unknown with reason `ValidationSetupFailed` and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
 
 The value is recorded in `status.lastForcedE4At` once the resulting E4 Job completes, so the same annotation won't loop. Bump the timestamp to trigger a fresh run.
 
 ### Transient credentials tolerance
 
-If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (typically during a tenant-namespace rebuild from a DR drill) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` are preserved at their last known-good values — a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
+If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (typically during a tenant-namespace rebuild from a DR drill) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
 
 The `BackupRepositoryConditional` controller cooperates with this: when a BR's `Healthy` rollup is `Unknown` (vs definitively `False`) and the BRC has a prior successful decision, the BRC preserves that decision rather than flipping to `whenDegraded` — preventing the recovery path from being torn down by the very disturbance it's recovering from.
 

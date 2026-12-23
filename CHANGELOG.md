@@ -43,6 +43,8 @@ of the GitHub release.
   location changes.
 - Metric `arete_validation_valid_until_timestamp_seconds`: when the last good
   result of a level expires.
+- Alert `AreteValidationWithoutResult` (critical): a level has been `Unknown` for
+  two hours.
 - `arete_validation_runs_total` counts runs that were stopped before they gave
   an answer as `result="incomplete"`. They were counted as `failure`.
 
@@ -95,6 +97,9 @@ of the GitHub release.
 - A validation that cannot start turns its condition to `Unknown` with the cause:
   the Job was refused, or its pod did not start within ten minutes. It was only
   logged.
+- The alert `AreteValidationStopped` fires when the last good result of any level
+  has expired, and is critical. It only watched E2 for a success within 24 hours,
+  and was silent when there had been none since the last restart.
 - `False` on `MetadataValid`, `SampledIntegrityValid` and
   `FullRetrievalCompleted` always means that the validator ran and rejected the
   repository.
