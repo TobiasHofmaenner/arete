@@ -1,0 +1,25 @@
+# Applies the manifest in the ConfigMap my-app-restore if the repository holds a
+# good backup, and the one in my-app-init if it is empty. In any other state it
+# applies nothing. Create both ConfigMaps in the same namespace, and allow the
+# controller to write the kinds in them (see "Permissions" in the README).
+apiVersion: arete.arete.io/v1alpha1
+kind: BackupRepositoryConditional
+metadata:
+  labels:
+    app.kubernetes.io/name: arete
+    app.kubernetes.io/managed-by: kustomize
+  name: backuprepositoryconditional-sample
+  namespace: default
+spec:
+  repositoryRef:
+    name: backuprepository-sample
+  whenHealthy:
+    manifestRef:
+      configMap:
+        name: my-app-restore
+        key: manifest.yaml
+  whenEmpty:
+    manifestRef:
+      configMap:
+        name: my-app-init
+        key: manifest.yaml

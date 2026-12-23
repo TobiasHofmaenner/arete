@@ -195,7 +195,7 @@ type BackupRepositorySpec struct {
 	// runs. Optional: setting it enables E3. Bounded to [6h, 168h] when set.
 	// There is no unit for days: 7 days are 168h.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('6h') && duration(self) <= duration('168h')",message="sampledRetrievalInterval must be between 6h and 7d when set"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('6h') && duration(self) <= duration('168h')",message="sampledRetrievalInterval must be between 6h and 168h when set, in hours, minutes or seconds (there is no unit for days)"
 	SampledRetrievalInterval *metav1.Duration `json:"sampledRetrievalInterval,omitempty"`
 
 	// sampledRetrievalObjects is the number of objects to download per E3
@@ -217,7 +217,7 @@ type BackupRepositorySpec struct {
 	// unset in defaults that apply to many repositories, and start single runs
 	// with the arete.io/force-e4 annotation instead.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 1d and 30d when set"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 24h and 720h when set, in hours, minutes or seconds (there is no unit for days)"
 	FullRetrievalInterval *metav1.Duration `json:"fullRetrievalInterval,omitempty"`
 
 	// fullRetrievalStorageClass is the StorageClass of the volume an E4 Job
@@ -255,7 +255,7 @@ type BackupRepositorySpec struct {
 	// maxBackupLag is the maximum age of the most recent successful backup
 	// before BackupCurrent flips to False. Bounded to [1h, 168h]. There is no
 	// unit for days: 7 days are 168h.
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('168h')",message="maxBackupLag must be between 1h and 7d"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('168h')",message="maxBackupLag must be between 1h and 168h, in hours, minutes or seconds (there is no unit for days)"
 	// +required
 	MaxBackupLag metav1.Duration `json:"maxBackupLag"`
 

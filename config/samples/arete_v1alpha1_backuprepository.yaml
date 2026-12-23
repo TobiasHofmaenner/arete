@@ -1,3 +1,6 @@
+# Validates a restic repository. Set the location, and create the Secret with
+# the keys AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and RESTIC_PASSWORD. There
+# is a longer example for wal-g in the README.
 apiVersion: arete.arete.io/v1alpha1
 kind: BackupRepository
 metadata:
@@ -6,4 +9,15 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: backuprepository-sample
 spec:
-  # TODO(user): Add fields here
+  s3:
+    endpoint: https://s3.example.com
+    region: us-east-1
+    bucket: backups
+    prefix: my-app/data
+    credentialsSecret:
+      name: my-app-backup
+      namespace: default
+  format: restic
+  probeInterval: 10m
+  metadataValidationInterval: 6h
+  maxBackupLag: 25h

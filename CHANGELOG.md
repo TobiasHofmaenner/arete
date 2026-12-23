@@ -163,6 +163,9 @@ of the GitHub release.
   30 seconds in all. Every reconcile has a time limit.
 - `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture` when the store
   dates the newest backup more than five minutes ahead. It was `True`.
+- The messages of the API server and the field descriptions give the limits of
+  intervals in hours and say that there is no unit for days. The limits are the
+  same.
 - The label of the wal-g validator image that holds the version of wal-g is
   `io.arete.walg-version`.
 
@@ -222,6 +225,8 @@ of the GitHub release.
   the whole database to the volume.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
+- The API server refused the `BackupRepository` example in the README, because
+  `7d` is not a duration, and both samples in `config/samples`.
 
 ### Security
 

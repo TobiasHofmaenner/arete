@@ -202,13 +202,14 @@ spec:
       WALG_LIBSODIUM_KEY_TRANSFORM: hex
   format: walg                          # walg | restic
 
-  # Per-level cadence (presence enables that level)
+  # Per-level cadence (presence enables that level). Units are h, m and s;
+  # there is no unit for days.
   probeInterval: 5m                     # E1 (required)
   metadataValidationInterval: 6h        # E2 (required)
   sampledRetrievalInterval: 6h          # E3 (optional)
   sampledRetrievalObjects: 10           # E3 sample size, scale-invariant
-  fullRetrievalInterval: 168h           # E4 (optional)
-  fullRetrievalStorageClass: ceph-bdr   # E4 PVC class (required iff E4 enabled)
+  fullRetrievalInterval: 168h           # E4 (optional), every 7 days; downloads the whole backup
+  fullRetrievalStorageClass: standard   # E4 PVC class (required iff E4 enabled)
   fullRetrievalPVCSize: 100Gi           # E4 PVC size (required iff E4 enabled); wal-g restores the whole database to it
 
   # SLO knobs

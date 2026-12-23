@@ -203,7 +203,8 @@ spec:
                   with the arete.io/force-e4 annotation instead.
                 type: string
                 x-kubernetes-validations:
-                - message: fullRetrievalInterval must be between 1d and 30d when set
+                - message: fullRetrievalInterval must be between 24h and 720h when
+                    set, in hours, minutes or seconds (there is no unit for days)
                   rule: duration(self) >= duration('24h') && duration(self) <= duration('720h')
               fullRetrievalPVCSize:
                 anyOf:
@@ -248,7 +249,8 @@ spec:
                   unit for days: 7 days are 168h.
                 type: string
                 x-kubernetes-validations:
-                - message: maxBackupLag must be between 1h and 7d
+                - message: maxBackupLag must be between 1h and 168h, in hours, minutes
+                    or seconds (there is no unit for days)
                   rule: duration(self) >= duration('1h') && duration(self) <= duration('168h')
               metadataValidationInterval:
                 description: |-
@@ -429,8 +431,8 @@ spec:
                   There is no unit for days: 7 days are 168h.
                 type: string
                 x-kubernetes-validations:
-                - message: sampledRetrievalInterval must be between 6h and 7d when
-                    set
+                - message: sampledRetrievalInterval must be between 6h and 168h when
+                    set, in hours, minutes or seconds (there is no unit for days)
                   rule: duration(self) >= duration('6h') && duration(self) <= duration('168h')
               sampledRetrievalObjects:
                 description: |-
