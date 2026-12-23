@@ -41,7 +41,7 @@ var (
 	t2 = t0.Add(48 * time.Hour)
 )
 
-const testPrefix = "tenant/nextcloud-v1/data"
+const testPrefix = "tenant/files"
 
 func TestResticLatestSnapshot_EmptyIsNotAnError(t *testing.T) {
 	f := newFakeS3(t)
@@ -91,7 +91,7 @@ func TestResticLatestSnapshot_ListFailureIsAnError(t *testing.T) {
 	}
 }
 
-const walgPrefix = "tenant/nextcloud-v1/postgres"
+const walgPrefix = "tenant/postgres"
 
 const validSentinel = `{"Version":2,"PgVersion":160008,` +
 	`"FinishTime":"2026-11-02T03:00:07.123456Z",` +
