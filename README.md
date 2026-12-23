@@ -378,6 +378,8 @@ In the store, the credentials need permission to list the prefix and to read its
 
 `BackupRepositoryConditional` applies manifests of any kind, which needs additional rights. The chart adds one cluster-wide rule per entry in `backupRepositoryConditional.childResourceTargets`. Anyone who may create a `BackupRepositoryConditional` and a ConfigMap in a namespace can have the controller create objects of these kinds in that namespace, so list only the kinds you use.
 
+The chart also installs the ClusterRoles `backuprepository-*-role` and `backuprepositoryconditional-*-role` (admin, editor and viewer) to bind to people. arete does not use them itself.
+
 ## Operator escape hatches
 
 ### `arete.io/force-revalidate`

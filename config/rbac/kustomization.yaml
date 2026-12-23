@@ -25,4 +25,6 @@ resources:
 - backuprepository_admin_role.yaml
 - backuprepository_editor_role.yaml
 - backuprepository_viewer_role.yaml
-
+- backuprepositoryconditional_admin_role.yaml
+- backuprepositoryconditional_editor_role.yaml
+- backuprepositoryconditional_viewer_role.yaml

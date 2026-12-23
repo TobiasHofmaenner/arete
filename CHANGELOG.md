@@ -65,6 +65,11 @@ of the GitHub release.
   an answer as `result="incomplete"`. They were counted as `failure`.
 - `status.observedBackupLocation` of a `BackupRepositoryConditional`: the
   repository in which it last saw a finished backup.
+- ClusterRoles `backuprepositoryconditional-admin-role`, `-editor-role` and
+  `-viewer-role`, to be bound to people who work with this kind. arete does not
+  use them. Whoever may create a `BackupRepositoryConditional` can let arete
+  create objects of the kinds in the chart value
+  `backupRepositoryConditional.childResourceTargets`.
 
 ### Changed
 
@@ -160,6 +165,17 @@ of the GitHub release.
   dates the newest backup more than five minutes ahead. It was `True`.
 - The label of the wal-g validator image that holds the version of wal-g is
   `io.arete.walg-version`.
+
+### Removed
+
+- The ClusterRoles `conditionalconfig-admin-role`, `-editor-role` and
+  `-viewer-role`. They granted rights on `conditionalconfigs`, a kind that
+  `BackupRepositoryConditional` replaced in 0.5.16. An upgrade deletes them. A
+  binding of your own that names one of them stays and grants nothing from then
+  on. Bind the new role in its place. The CRD
+  `conditionalconfigs.arete.arete.io`, which 0.5.15 or older has left in a
+  cluster, can be deleted.
+- The placeholder icon of the chart.
 
 ### Fixed
 

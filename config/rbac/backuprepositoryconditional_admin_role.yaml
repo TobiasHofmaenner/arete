@@ -1,28 +1,31 @@
-{{- if .Values.rbac.enable }}
 # This rule is not used by the project arete itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
 # Grants full permissions ('*') over arete.arete.io.
 # This role is intended for users authorized to modify roles and bindings within the cluster,
 # enabling them to delegate specific permissions to other users or groups as needed.
+#
+# Whoever may create a BackupRepositoryConditional and a ConfigMap or Secret in
+# a namespace can have arete create objects there of every kind that the
+# manager's service account may create.
 
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    {{- include "chart.labels" . | nindent 4 }}
-  name: conditionalconfig-admin-role
+    app.kubernetes.io/name: arete
+    app.kubernetes.io/managed-by: kustomize
+  name: backuprepositoryconditional-admin-role
 rules:
 - apiGroups:
   - arete.arete.io
   resources:
-  - conditionalconfigs
+  - backuprepositoryconditionals
   verbs:
   - '*'
 - apiGroups:
   - arete.arete.io
   resources:
-  - conditionalconfigs/status
+  - backuprepositoryconditionals/status
   verbs:
   - get
-{{- end -}}

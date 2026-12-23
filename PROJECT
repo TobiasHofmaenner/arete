@@ -13,7 +13,6 @@ repo: github.com/TobiasHofmaenner/arete
 resources:
 - api:
     crdVersion: v1
-    namespaced: true
   controller: true
   domain: arete.io
   group: arete
@@ -26,7 +25,7 @@ resources:
   controller: true
   domain: arete.io
   group: arete
-  kind: ConditionalConfig
+  kind: BackupRepositoryConditional
   path: github.com/TobiasHofmaenner/arete/api/v1alpha1
   version: v1alpha1
 version: "3"
