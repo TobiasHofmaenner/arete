@@ -8,7 +8,12 @@
     // in workflow env blocks and in the Makefile.
     'customManagers:githubActionsVersions',
     'customManagers:makefileVersions',
+    // Pin actions and base images by digest and keep the digests current.
+    'helpers:pinGitHubActionDigests',
+    'docker:pinDigests',
   ],
+  // config:recommended skips test directories; the e2e tests pin an image.
+  ignorePaths: [],
   timezone: 'Europe/Zurich',
   // Report known vulnerabilities in dependencies even without GitHub alert access.
   osvVulnerabilityAlerts: true,
@@ -22,8 +27,39 @@
         '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*version: (?<currentValue>\\S+)',
       ],
     },
+    {
+      customType: 'regex',
+      description: 'restic validator image in the chart values',
+      managerFilePatterns: ['/^dist/chart/values\\.yaml$/'],
+      matchStrings: ['repository: (?<depName>restic/restic)\\n\\s*tag: "(?<currentValue>[^"@]+)"'],
+      datasourceTemplate: 'docker',
+    },
+    {
+      customType: 'regex',
+      description: 'Images pinned in the e2e tests',
+      managerFilePatterns: ['/^test/e2e/.+\\.go$/'],
+      matchStrings: [
+        '// renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\nconst \\w+ = "[^:"]+:(?<currentValue>[^@"]+)@(?<currentDigest>sha256:[a-f0-9]+)"',
+      ],
+    },
   ],
   packageRules: [
+    {
+      description: 'Wait a week before taking a release, so that a compromised one can be noticed first. Does not delay vulnerability fixes. Other datasources do not reliably publish release dates.',
+      matchDatasources: ['github-tags', 'github-releases', 'go'],
+      minimumReleaseAge: '7 days',
+    },
+    {
+      description: 'Actions: one pull request for all updates within a major version',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pinDigest'],
+      groupName: 'github actions',
+    },
+    {
+      description: 'restic stays a plain tag: a mirror set through "repository" may have other digests',
+      matchPackageNames: ['restic/restic'],
+      pinDigests: false,
+    },
     {
       description: 'Kubernetes libraries move together',
       matchPackageNames: ['k8s.io/**', 'sigs.k8s.io/controller-runtime', 'sigs.k8s.io/controller-tools'],
@@ -34,6 +70,16 @@
       matchPackageNames: ['k8s.io/**', 'sigs.k8s.io/controller-runtime', 'sigs.k8s.io/controller-tools'],
       matchUpdateTypes: ['minor', 'major'],
       dependencyDashboardApproval: true,
+    },
+    {
+      description: 'wal-g validator: WALG_VERSION in the Dockerfile must be raised with the plugin image, the build checks it',
+      matchPackageNames: ['ghcr.io/wal-g/cnpg-plugin-wal-g'],
+      prBodyNotes: ['Set `WALG_VERSION` in `validators/walg/Dockerfile` to the wal-g version of this plugin release. The image build fails until both match.'],
+    },
+    {
+      description: 'wal-g validator: stay on the Ubuntu release that the plugin image uses for the same binary',
+      matchPackageNames: ['ubuntu'],
+      allowedVersions: '24.04',
     },
     {
       description: 'golangci-lint: Makefile and .custom-gcl.yml must change together',

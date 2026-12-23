@@ -4,63 +4,69 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: chart-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
-  # renovate: datasource=github-releases depName=kubernetes-sigs/kind
-  KIND_VERSION: v0.33.0
   # Same major as the Helm library inside Flux's helm-controller, which installs this chart.
   # renovate: datasource=github-releases depName=helm/helm
-  HELM_VERSION: v4.3.2
+  HELM_VERSION: v4.3.3
 
 jobs:
   test-chart:
     name: chart
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - name: Clone the code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-
-      - name: Install kind
-        run: |
-          curl -fsSLo ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-$(go env GOARCH)"
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
-
-      - name: Verify kind installation
-        run: kind version
-
-      - name: Create kind cluster
-        run: kind create cluster
-
-      - name: Prepare arete
-        run: |
-          make docker-build IMG=arete:v0.1.0
-          kind load docker-image arete:v0.1.0
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/test-chart.yml
 
       - name: Install Helm
-        uses: azure/setup-helm@v5
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
+          checksum-policy: required
 
-      - name: Verify Helm installation
-        run: helm version
+      - name: Lint the chart and validate the rendered manifests
+        run: make lint-chart
 
-      - name: Lint Helm Chart
+      - name: Create kind cluster
+        run: make setup-test-e2e KIND_CLUSTER=chart
+
+      - name: Build the image and load it into the cluster
         run: |
-          helm lint ./dist/chart
+          make docker-build IMG=arete:ci
+          bin/kind load docker-image arete:ci --name chart
 
-      - name: Install Helm chart for project
+      # --wait: the install only succeeds when the manager from this commit
+      # starts and becomes ready.
+      - name: Install the chart with the image of this commit
         run: |
-          helm install my-release ./dist/chart --create-namespace --namespace arete-system
+          helm install arete dist/chart \
+            --namespace arete-system --create-namespace \
+            --set controllerManager.container.image.repository=arete \
+            --set controllerManager.container.image.tag=ci \
+            --wait --timeout 3m
 
-      - name: Check Helm release status
+      - name: Show the state of the manager
+        if: failure()
         run: |
-          helm status my-release --namespace arete-system
+          kubectl --namespace arete-system describe pods
+          kubectl --namespace arete-system logs deployment/arete-controller-manager --tail 100

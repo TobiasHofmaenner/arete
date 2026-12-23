@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/release.yaml:
+    ignore:
+      # GitHub's syntax for a workflow of the same repository since July 2026,
+      # which actionlint 1.7.12 does not know yet.
+      - 'reusable workflow call "\$/\.github/workflows/[a-z0-9-]+\.yml" at "uses" is not following the format'

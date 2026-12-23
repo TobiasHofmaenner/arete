@@ -4,35 +4,65 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
-permissions:
-  contents: read
+permissions: {}
 
-env:
-  # renovate: datasource=github-releases depName=kubernetes-sigs/kind
-  KIND_VERSION: v0.33.0
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test-e2e:
-    name: e2e
-    runs-on: ubuntu-latest
+    name: e2e (${{ matrix.kubernetes }} Kubernetes)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Kubernetes minor that still gets patches upstream. Raise it
+          # when that minor reaches its end of life. Images and digests are listed
+          # in the release notes of kind.
+          - kubernetes: oldest
+            node-image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+          # Empty: the default node image of the kind release in the Makefile.
+          - kubernetes: newest
+            node-image: ''
     steps:
       - name: Clone the code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-
-      - name: Install kind
-        run: |
-          curl -fsSLo ./kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-$(go env GOARCH)"
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
-
-      - name: Verify kind installation
-        run: kind version
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/test-e2e.yml
 
       - name: Running Test e2e
+        env:
+          KIND_NODE_IMAGE: ${{ matrix.node-image }}
         run: make test-e2e
+
+  # One check with a fixed name for branch protection. It runs even if the
+  # matrix failed or was cancelled, because a skipped check counts as passed.
+  e2e:
+    name: e2e
+    needs: test-e2e
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check the result of every Kubernetes version
+        env:
+          RESULT: ${{ needs.test-e2e.result }}
+        run: |
+          echo "e2e tests: ${RESULT}"
+          test "${RESULT}" = success

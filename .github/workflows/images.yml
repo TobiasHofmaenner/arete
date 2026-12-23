@@ -1,0 +1,59 @@
+name: Images
+
+# Builds, starts and scans both images for every change. Nothing is published
+# here: release.yaml does that for version tags. The job names say "push"
+# because branch protection requires these names.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: images-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build + push image
+            kind: manager
+            context: .
+          - name: Build + push wal-g validator image
+            kind: validator-walg
+            context: validators/walg
+    env:
+      KIND: ${{ matrix.kind }}
+      CONTEXT: ${{ matrix.context }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No layer cache: the validator image installs security updates while it is
+      # built, and a cached layer would keep old packages.
+      - name: Build
+        run: docker build --tag "arete-${KIND}:ci" --build-arg VERSION=ci "${CONTEXT}"
+
+      - name: Start the image
+        run: hack/check-image.sh "${KIND}" "arete-${KIND}:ci" ci
+
+      # Fails on High and Critical findings that have a fix. Exceptions are in
+      # .grype.yaml.
+      - name: Scan the image for known vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: arete-${{ matrix.kind }}:ci
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table

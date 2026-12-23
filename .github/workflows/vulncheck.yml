@@ -1,8 +1,9 @@
 name: Vulnerability check
 
-# Runs on every change and once a week, so a new advisory against an
-# unchanged tree is reported too. Scans the Go standard library as well as
-# modules, and only reports vulnerabilities the code can actually reach.
+# govulncheck runs on every change and once a week, so a new advisory against
+# an unchanged tree is reported too. It scans the Go standard library as well
+# as modules, and only reports vulnerabilities the code can actually reach.
+# The weekly run also scans the images of the latest release.
 #
 # Note: GitHub disables scheduled workflows in public repositories after
 # 60 days without repository activity.
@@ -12,26 +13,67 @@ on:
   pull_request:
   schedule:
     - cron: '17 5 * * 1'
+  workflow_dispatch:
+  workflow_call:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: vulncheck-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   # renovate: datasource=go depName=golang.org/x/vuln
-  GOVULNCHECK_VERSION: v1.10.0
+  GOVULNCHECK_VERSION: v1.11.0
 
 jobs:
   govulncheck:
     name: govulncheck
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Clone the code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/vulncheck.yml
 
       - name: Run govulncheck
         run: go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" ./...
+
+  # A failure here means: the last release has a known problem that a new
+  # release would fix. Same rule as for pull requests in images.yml.
+  published-images:
+    name: Scan ${{ matrix.image }}:latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [arete, arete-validator-walg]
+    steps:
+      # For .grype.yaml, which holds the exceptions.
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan the image for known vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ghcr.io/tobiashofmaenner/${{ matrix.image }}:latest
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
