@@ -139,16 +139,11 @@ func (s walgStore) list(
 	if after != "" {
 		opts.StartAfter = opts.Prefix + after
 	}
-	for obj := range s.client.ListObjectsIter(ctx, s.bucket, opts) {
-		if obj.Err != nil {
-			return fmt.Errorf("list %s: %w", opts.Prefix, obj.Err)
+	for obj, err := range listObjects(ctx, s.client, s.bucket, opts) {
+		if err != nil {
+			return fmt.Errorf("list %s: %w", opts.Prefix, err)
 		}
 		visit(strings.TrimPrefix(obj.Key, opts.Prefix), obj)
-	}
-	// minio-go ends a listing without an error when the context is cancelled
-	// between two pages. Half a listing would look like missing objects.
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("list %s: %w", opts.Prefix, err)
 	}
 	return nil
 }
@@ -300,15 +295,12 @@ func (s walgStore) missingFilesOf(
 // tarParts reads the names of the tar parts from files_metadata.json. The
 // file also lists every file of the database cluster and can exceed a
 // gigabyte, so it is read as a stream.
-func (s walgStore) tarParts(ctx context.Context, name string) ([]string, error) {
+func (s walgStore) tarParts(ctx context.Context, name string) (parts []string, err error) {
 	key := s.prefix + name
-	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", key, err)
-	}
-	defer func() { _ = obj.Close() }()
-	parts, err := parseWalgTarParts(obj)
-	if err != nil {
+	if err := readObject(ctx, s.client, s.bucket, key, func(r io.Reader) (err error) {
+		parts, err = parseWalgTarParts(r)
+		return err
+	}); err != nil {
 		return nil, fmt.Errorf("read %s: %w", key, err)
 	}
 	return parts, nil

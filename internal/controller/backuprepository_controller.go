@@ -272,15 +272,19 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		e4ForceNeeded = !alreadyPostForce
 	}
 
-	// E1 probe (in-process).
-	probe := probeRepository(ctx, br.Spec, creds)
+	// E1 probe (in-process). Reads from the store end some time before the
+	// reconcile does, so that their outcome can still be written to status,
+	// also when it is "could not be read".
+	storeCtx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	probe := probeRepository(storeCtx, br.Spec, creds)
 
 	// Full listing: made when the inventory is due or when E3 needs a sample,
 	// and at most once per reconcile.
 	known := br.Status.ObservedInventory
 	due := r.inventoryDue(&br, known, time.Now())
 	list := sync.OnceValues(func() (*fullListing, error) {
-		l, err := r.listRepository(ctx, &br, creds, known, due, &probe, forceTS)
+		l, err := r.listRepository(storeCtx, &br, creds, known, due, &probe, forceTS)
 		waiting = waiting || errors.Is(err, errListingQueued)
 		// A listing made for E3 must not announce an empty repository ahead
 		// of the inventory's own schedule: "no objects" decides whether
@@ -293,7 +297,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if due && probe.Reachable {
 		_, _ = list() // listRepository logs what went wrong
 	}
-	if r.probeWalg(ctx, &br, creds, &probe, forceTS, time.Now()) {
+	if r.probeWalg(storeCtx, &br, creds, &probe, forceTS, time.Now()) {
 		waiting = true
 	}
 
@@ -1620,6 +1624,18 @@ func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // worker cannot keep up with a few dozen repositories.
 const maxConcurrentRepositories = 4
 
+// storeTimeout bounds all reads from the store in one reconcile. It leaves room
+// for the longest ones, a full listing and the check of the newest wal-g base
+// backup, one after the other.
+const storeTimeout = inventoryTimeout + walgCheckTimeout + 5*time.Minute
+
+// reconcileTimeout ends a reconcile that hangs for whatever reason. The worker
+// is free again, and so are the repository's turn for a listing and its
+// validation slot. It must exceed storeTimeout: with the context of the
+// reconcile gone nothing can be written to status, and the last one, possibly
+// a healthy one, would stay.
+const reconcileTimeout = storeTimeout + defaultReconcileTimeout
+
 // repositoryControllerOptions returns the queue and worker settings of the
 // BackupRepository controller.
 //
@@ -1634,6 +1650,7 @@ func repositoryControllerOptions() controller.Options {
 	return controller.Options{
 		MaxConcurrentReconciles: maxConcurrentRepositories,
 		UsePriorityQueue:        new(false),
+		ReconciliationTimeout:   reconcileTimeout,
 	}
 }
 

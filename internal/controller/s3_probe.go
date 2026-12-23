@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/url"
 	"strings"
 	"time"
@@ -38,6 +39,28 @@ import (
 // some proxy chains (notably Cloudflare-fronted Ceph RGW) mangle, breaking
 // SigV4 verification at the backend. minio-go is purpose-built for
 // S3-compatible backends and avoids those headers entirely.
+
+// A store that stops in the middle of an answer keeps the connection open, and
+// neither the S3 client nor the operating system ends the wait. Every read
+// therefore has a limit:
+//
+//   - storeSilence is part of listObjects and readObject, which all listings
+//     and downloads go through,
+//   - each caller bounds the whole of what it reads (smallReadTimeout,
+//     inventoryTimeout, walgCheckTimeout),
+//   - storeTimeout bounds all reads of one reconcile together.
+//
+// A read that runs into a limit is an error like any other, never an answer.
+
+// storeSilence is how long a listing or a download waits for the next piece of
+// an answer. The S3 client gives up on a request without any answer after a
+// minute and repeats it, so this leaves room for a second attempt. A variable
+// so that tests need not wait.
+var storeSilence = 2 * time.Minute
+
+// smallReadTimeout bounds a request that every working store answers at once:
+// a short listing or a small file. A variable for the same reason.
+var smallReadTimeout = 30 * time.Second
 
 // S3Credentials carries the resolved values from the credentialsSecret.
 type S3Credentials struct {
@@ -175,16 +198,16 @@ func checkReachability(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (bool, string, string) {
 	const probeReachabilityCap = 10
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	count := 0
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
+	for _, err := range listObjects(listCtx, client, spec.S3.Bucket, minio.ListObjectsOptions{
 		Prefix:    spec.S3.Prefix + "/",
 		Recursive: false,
 	}) {
-		if obj.Err != nil {
-			reason, msg := classifyS3Error(obj.Err)
+		if err != nil {
+			reason, msg := classifyS3Error(err)
 			return false, reason, msg
 		}
 		count++
@@ -241,7 +264,7 @@ const (
 func checkDeclaredBucketSettings(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (checked []string, ok bool, reason, message string) {
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	if spec.S3.RequireObjectLock {
@@ -376,7 +399,7 @@ func readWalgSentinel(
 ) (string, *metav1.Time, *aretev1alpha1.LatestBackupStatus, error) {
 	// wal-g writes one sentinel per base backup at the top of
 	// `<prefix>/basebackups_005/`, next to the per-backup directories.
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	store := newWalgStore(client, spec)
@@ -458,17 +481,17 @@ func formatPgVersion(v int) string {
 func readResticLatestSnapshotTime(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (*metav1.Time, error) {
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	var newest time.Time
 	count := 0
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
+	for obj, err := range listObjects(listCtx, client, spec.S3.Bucket, minio.ListObjectsOptions{
 		Prefix:    spec.S3.Prefix + "/snapshots/",
 		Recursive: false,
 	}) {
-		if obj.Err != nil {
-			return nil, fmt.Errorf("list %s/snapshots/: %w", spec.S3.Prefix, obj.Err)
+		if err != nil {
+			return nil, fmt.Errorf("list %s/snapshots/: %w", spec.S3.Prefix, err)
 		}
 		count++
 		if obj.LastModified.After(newest) {
@@ -482,16 +505,88 @@ func readResticLatestSnapshotTime(
 	return &t, nil
 }
 
-// getObjectBody reads an S3 object fully into memory. Only used for tiny
-// sentinel/config files — guarded by a hard size cap to refuse to slurp
-// anything large by accident.
-func getObjectBody(ctx context.Context, client *minio.Client, bucket, key string) ([]byte, error) {
-	const maxBytes = 64 * 1024 // sentinel files are well under 1 KiB
+// ----- reading with a limit -----
 
+// listObjects lists what lies under opts.Prefix. A listing that did not reach
+// its end always yields an error as its last element. minio-go ends the loop
+// without one when the context expires between two pages, and half a listing
+// would look like missing objects.
+func listObjects(
+	ctx context.Context, client *minio.Client, bucket string, opts minio.ListObjectsOptions,
+) iter.Seq2[minio.ObjectInfo, error] {
+	return func(yield func(minio.ObjectInfo, error) bool) {
+		ctx, heard, stop := untilSilent(ctx)
+		defer stop()
+		for obj := range client.ListObjectsIter(ctx, bucket, opts) {
+			if obj.Err != nil {
+				yield(minio.ObjectInfo{}, readError(ctx, obj.Err))
+				return
+			}
+			heard()
+			if !yield(obj, nil) {
+				return
+			}
+		}
+		if err := context.Cause(ctx); err != nil {
+			yield(minio.ObjectInfo{}, err)
+		}
+	}
+}
+
+// readObject passes the content of an object to consume, as a stream.
+func readObject(
+	ctx context.Context, client *minio.Client, bucket, key string, consume func(io.Reader) error,
+) error {
+	ctx, heard, stop := untilSilent(ctx)
+	defer stop()
 	obj, err := client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = obj.Close() }()
-	return io.ReadAll(io.LimitReader(obj, maxBytes))
+	if err := consume(readerFunc(func(p []byte) (int, error) {
+		n, err := obj.Read(p)
+		heard()
+		return n, err
+	})); err != nil {
+		return readError(ctx, err)
+	}
+	return nil
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// untilSilent returns a context that ends when heard has not been called for
+// storeSilence. stop releases it.
+func untilSilent(parent context.Context) (ctx context.Context, heard, stop func()) {
+	limit := storeSilence
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(limit, func() { cancel(fmt.Errorf("the store sent nothing for %s", limit)) })
+	return ctx, func() { timer.Reset(limit) }, func() { timer.Stop(); cancel(nil) }
+}
+
+// readError returns why a read failed. When its context has ended that is the
+// reason, and err only says that the connection was closed.
+func readError(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
+}
+
+// getObjectBody reads an S3 object fully into memory. Only used for tiny
+// sentinel and config files, and guarded by a hard size cap to refuse to slurp
+// anything large by accident.
+func getObjectBody(ctx context.Context, client *minio.Client, bucket, key string) (body []byte, err error) {
+	const maxBytes = 64 * 1024 // sentinel files are well under 1 KiB
+
+	ctx, cancel := context.WithTimeout(ctx, smallReadTimeout)
+	defer cancel()
+	err = readObject(ctx, client, bucket, key, func(r io.Reader) (err error) {
+		body, err = io.ReadAll(io.LimitReader(r, maxBytes))
+		return err
+	})
+	return body, err
 }

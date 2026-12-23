@@ -538,6 +538,10 @@ var forbiddenExtraEnvNames = map[string]bool{
 
 func forbiddenExtraEnv(name string) bool { return forbiddenExtraEnvNames[name] }
 
+// podLogTimeout bounds reading the end of a validator's log. A variable so that
+// tests need not wait.
+var podLogTimeout = 30 * time.Second
+
 // readJobOutput pulls the last 20 lines of the Job's pod logs. Used to
 // surface a meaningful error message in the MetadataValid condition.
 // On any failure, returns a generic placeholder rather than blocking the
@@ -548,6 +552,10 @@ func (r *BackupRepositoryReconciler) readJobOutput(
 	if r.PodLogs == nil {
 		return "(pod log retrieval not configured)"
 	}
+	// The API server passes the log through from the node and sets no limit of
+	// its own.
+	ctx, cancel := context.WithTimeout(ctx, podLogTimeout)
+	defer cancel()
 	pods, err := r.validatorPods(ctx, job)
 	if err != nil {
 		return fmt.Sprintf("(pod lookup failed: %s)", err.Error())

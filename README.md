@@ -46,7 +46,7 @@ Listing every object of a repository is the heaviest request arete makes. It is 
 - **Kept across restarts.** `status.observedInventory.observedAt` records when it was taken, `status.observedLocation` (format, endpoint, bucket and prefix) which repository it describes. After a restart only repositories that are due are listed. When the spec points to another repository, the old numbers are removed at once.
 - **One listing for both purposes.** A listing made for E3 also renews the inventory.
 
-A listing is aborted after ten minutes and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
+A listing is aborted when the store sends nothing for two minutes, or after ten minutes in all, and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
 
 An empty repository is recognised with a single request on every probe and does not wait in line.
 

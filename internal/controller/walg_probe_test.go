@@ -170,6 +170,45 @@ func TestProbeWalg_NoAnswerDoesNotReplaceARejection(t *testing.T) {
 	}
 }
 
+// The newest segment is looked up on every probe. When that fails, the store
+// may have lost the WAL, and the last check says nothing about it.
+func TestProbeWalg_WALCannotBeListed(t *testing.T) {
+	const walDir = walgPrefix + "/wal_005/"
+	const files = walgPrefix + "/basebackups_005/base_000000010000000000000005/"
+	w := newWalgRepo(t)
+	w.backup(1, 5, 7, t0, "")
+	w.wal(1, 5, 20, t1)
+	r, br := &BackupRepositoryReconciler{}, w.walgBR()
+	want := func(now time.Time, status metav1.ConditionStatus) {
+		t.Helper()
+		if p := w.probe(r, br, time.Time{}, now); p.BackupComplete.Status != status {
+			t.Fatalf("BackupComplete = %+v, want %s", p.BackupComplete, status)
+		}
+		if n := br.Status.ObservedNewestWALSegment; n == nil || n.Name != segName(1, 20) {
+			t.Errorf("newest segment = %+v, want the last known one", n)
+		}
+	}
+	want(t2, condIsTrue)
+	w.listErr[walDir] = "AccessDenied"
+	want(t2.Add(10*time.Minute), condIsUnknown)
+	delete(w.listErr, walDir)
+	checked := w.listedKeys[files]
+	want(t2.Add(20*time.Minute), condIsTrue)
+	if w.listedKeys[files] != checked {
+		t.Error("the files were checked again although only the lookup had failed")
+	}
+
+	// A check that was due while the WAL could not be listed stays due.
+	w.listErr[walDir] = "AccessDenied"
+	want(t2.Add(7*time.Hour), condIsUnknown)
+	delete(w.listErr, walDir)
+	w.remove(walDir + segName(1, 10))
+	want(t2.Add(7*time.Hour+10*time.Minute), condIsFalse)
+	// And no answer does not replace a proven gap.
+	w.listErr[walDir] = "AccessDenied"
+	want(t2.Add(7*time.Hour+20*time.Minute), condIsFalse)
+}
+
 // The check can list as much as an inventory, so only one of either kind runs
 // at a time.
 func TestProbeWalg_WaitsForItsTurn(t *testing.T) {

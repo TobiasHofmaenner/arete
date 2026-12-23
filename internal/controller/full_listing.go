@@ -48,8 +48,8 @@ import (
 //     (walkRepository).
 
 // inventoryTimeout bounds one full listing. Together with walgCheckTimeout it
-// is how long a store that stops answering can keep the other repositories
-// waiting.
+// is how long a large repository can keep the others waiting. A store that
+// stops answering is given up after storeSilence.
 const inventoryTimeout = 10 * time.Minute
 
 // inventoryRetryInterval is how long arete waits before listing a repository
@@ -266,16 +266,16 @@ func (r *BackupRepositoryReconciler) listRepository(
 
 // holdsObjects reports whether there is at least one object under the prefix.
 func holdsObjects(ctx context.Context, client *minio.Client, bucket, prefix string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
-	for obj := range client.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{
+	for _, err := range listObjects(ctx, client, bucket, minio.ListObjectsOptions{
 		Prefix:    prefix,
 		Recursive: true,
 		MaxKeys:   1,
 	}) {
-		return obj.Err == nil, obj.Err
+		return err == nil, err
 	}
-	return false, ctx.Err()
+	return false, nil
 }
 
 // walkRepository lists every object under the prefix once. From that it
@@ -307,12 +307,13 @@ func walkRepository(
 		oldest, newest time.Time
 	)
 	inv := newInventory()
-	for obj := range client.ListObjectsIter(ctx, spec.S3.Bucket, minio.ListObjectsOptions{
+	for obj, err := range listObjects(ctx, client, spec.S3.Bucket, minio.ListObjectsOptions{
 		Prefix:    spec.S3.Prefix + "/",
 		Recursive: true,
 	}) {
-		if obj.Err != nil {
-			return nil, obj.Err
+		if err != nil {
+			// What was counted until here is not the repository.
+			return nil, fmt.Errorf("listing stopped after %d objects: %w", inv.ObjectCount, err)
 		}
 		inv.ObjectCount++
 		bytes += obj.Size
@@ -337,11 +338,6 @@ func walkRepository(
 				sample[i] = s
 			}
 		}
-	}
-	// The iterator ends without an error when the context expires between two
-	// pages. What was counted until then is not the repository.
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("listing stopped after %d objects: %w", inv.ObjectCount, err)
 	}
 
 	inv.TotalBytes = *resource.NewQuantity(bytes, resource.BinarySI)

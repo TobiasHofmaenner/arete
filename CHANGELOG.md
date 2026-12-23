@@ -133,6 +133,9 @@ of the GitHub release.
   `BackupRepository` at an unused prefix. The second check needs the permission
   `s3:ListBucketVersions`. Without it `whenEmpty` is applied as before, and the
   message of `Decided` says that deleted backups were not looked for.
+- A store that stops answering is reported within one probe. A listing or a
+  download ends when nothing arrives for two minutes, and small requests end after
+  30 seconds in all. Every reconcile has a time limit.
 
 ### Fixed
 
@@ -146,7 +149,11 @@ of the GitHub release.
 - A `BackupRepositoryConditional` that is being deleted no longer applies its
   manifest again while Kubernetes deletes the object it created.
 - A listing that was cut off between two pages counted as complete, with a
-  number of objects that was too small, down to zero.
+  number of objects that was too small, down to zero. For restic, the time of the
+  last backup could be too old or missing for the same reason.
+- A store that stopped in the middle of a wal-g sentinel, or a validator log that
+  never ended, blocked a worker without a limit. The repository kept its last
+  status meanwhile, and a few of them could stop all probes.
 - An inventory of zero objects is checked again on every probe, so a repository
   that has received data no longer counts as empty until the next inventory.
 - A sampled retrieval (E3) of a wal-g repository accepted any file that was not

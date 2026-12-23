@@ -209,8 +209,8 @@ spec:
         description: |
           The last complete listing of {{`{{ $labels.br }}`}} is more than two
           days old, or there has never been one. Look for "full listing
-          failed" in the controller log; a listing that takes longer than
-          ten minutes is aborted. If listings succeed and
+          failed" in the controller log; a listing is aborted after ten
+          minutes, or when the store sends nothing for two. If listings succeed and
           status.observedInventory has no observedAt, the installed CRD is
           older than the controller.
 

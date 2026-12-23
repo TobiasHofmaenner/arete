@@ -29,7 +29,8 @@ import (
 )
 
 // walgCheckTimeout bounds what probeWalg adds to a probe. Most of it is one
-// listing of the WAL behind the newest base backup.
+// listing of the WAL behind the newest base backup. A store that stops
+// answering is given up after storeSilence.
 const walgCheckTimeout = 10 * time.Minute
 
 // walgCheck is the outcome of a completeness check. The condition is kept
@@ -91,40 +92,58 @@ func (r *BackupRepositoryReconciler) probeWalg(
 	// known yet, the search starts at the base backup, which is as long a
 	// listing as the check makes.
 	found := false
+	var listErr error
 	lookFrom := func(from walgSegment) {
-		newest, err := store.newestSegment(checkCtx, from)
-		if err != nil {
-			log.Error(err, "listing the newest WAL segment failed; keeping the previous one")
-		} else if newest != nil {
+		var newest *archivedSegment
+		if newest, listErr = store.newestSegment(checkCtx, from); newest != nil {
 			p.NewestWALSegment = &aretev1alpha1.WALSegmentStatus{
 				Name: newest.String(), ArchivedAt: metav1.NewTime(newest.at),
 			}
 		}
-		found = err != nil || newest != nil
+		found = newest != nil
 	}
+	checkDue := last.due(br, p.LatestBackup.Name, forcedAt, now)
+	// putOff keeps the check due until it has run, also if the annotation that
+	// asked for it has been honoured in the meantime.
+	putOff := func() {
+		if checkDue {
+			last.settled = false
+			r.walgChecks.Store(br.Name, last)
+		}
+	}
+	// unreadable reports that the WAL cannot be listed. The previous newest
+	// segment stays, but a store that does not answer now must not pass for a
+	// complete one, and the check would only fail in the same way.
+	unreadable := func() bool {
+		log.Error(listErr, "listing the newest WAL segment failed; keeping the previous one")
+		putOff()
+		p.BackupComplete = replaceResult(last.condition, walgUndetermined(p.LatestBackup.Name, listErr))
+		return false
+	}
+
 	if known := p.NewestWALSegment; known != nil {
 		if from, ok := parseWalgSegment(known.Name); ok {
 			lookFrom(from)
 		}
 	}
-	checkDue := last.due(br, p.LatestBackup.Name, forcedAt, now)
+	if listErr != nil {
+		return unreadable()
+	}
 	if found && !checkDue {
 		return false
 	}
 	if !r.listings.start(br.Name) {
 		log.Info("the check of the newest base backup is due; waiting for its turn")
-		if checkDue {
-			// Due until it has run, also if the annotation that asked for it
-			// has been honoured by the time the turn comes.
-			last.settled = false
-			r.walgChecks.Store(br.Name, last)
-		}
+		putOff()
 		p.BackupComplete = last.expired(br, now)
 		return true
 	}
 	if !found {
 		if from, ok := walgBackupStart(p.LatestBackup.Name); ok {
 			lookFrom(from)
+		}
+		if listErr != nil {
+			return unreadable()
 		}
 		if !found {
 			p.NewestWALSegment = nil

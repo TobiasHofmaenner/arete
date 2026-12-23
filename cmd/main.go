@@ -201,6 +201,7 @@ func main() {
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions(),
 		Client:                 controller.ClientOptions(),
+		Controller:             controller.ControllerOptions(),
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
