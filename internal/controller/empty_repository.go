@@ -124,10 +124,12 @@ func emptyRefusedByStatus(
 	switch {
 	case taken == nil:
 		return unproven("the status of BackupRepository %q does not say when it was last seen empty", br.Name)
-	case taken.Before(&brc.CreationTimestamp):
+	case taken.Before(&brc.CreationTimestamp) && !forceTimestampInFuture(brc.CreationTimestamp.Time, now):
 		// Timestamps have a resolution of one second. The same second counts:
 		// a repository and its conditional are often created together, and
-		// confirmEmpty makes an observation that is newer in any case.
+		// confirmEmpty makes an observation that is newer in any case. That
+		// is enough when the creation time lies in the future because the
+		// clock was wrong: no probe would be newer until then.
 		return unproven("BackupRepository %q was last seen empty at %s, before this object was created",
 			br.Name, stamp(taken.Time))
 	case now.Sub(taken.Time) > emptyEvidenceProbes*br.Spec.ProbeInterval.Duration,

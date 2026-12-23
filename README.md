@@ -290,7 +290,7 @@ A `BackupRepository` may have zero, one, or many BRCs pointing at it. Repos with
 
 Initialising an empty database although backups exist cannot be undone, so `whenEmpty` needs more than a status that shows no backup and no objects. Each time before the manifest is applied, all of this has to hold:
 
-1. **The status is a current proof.** It describes the location in the current spec (`observedLocation`, `observedGeneration`), the last probe reached the store, and the inventory of zero objects is younger than three `probeInterval`s and not older than the `BackupRepositoryConditional`.
+1. **The status is a current proof.** It describes the location in the current spec (`observedLocation`, `observedGeneration`), the last probe reached the store, and the inventory of zero objects is younger than three `probeInterval`s and not older than the `BackupRepositoryConditional` (unless a wrong clock dated that in the future).
 2. **The repository held no backup before**, as far as arete ever knew. `status.observedBackupLocation` of the `BackupRepository` records the location in which arete last knew of one: a backup was listed or claimed there, or a sampled or full retrieval succeeded. It stays when the backup is gone. The `BackupRepositoryConditional` keeps a copy, because the `BackupRepository` can be created again.
 3. **The store confirms it.** arete lists the prefix again, and then the object versions under it. In a versioned bucket, older versions and delete markers show that something was deleted.
 4. **Neither object has changed** since, according to the API server.

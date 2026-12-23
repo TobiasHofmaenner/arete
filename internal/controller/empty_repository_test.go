@@ -725,6 +725,15 @@ func TestEmpty_FolderObjects(t *testing.T) {
 	})
 }
 
+// The clock of the API server was wrong when the conditional was created. No
+// probe would be newer than that for a year.
+func TestEmpty_ConditionalFromTheFuture(t *testing.T) {
+	l := startEmpty(t, "clock")
+	l.reconcile()
+	l.declare("skewed", -2*time.Minute, nil).wantRefusal(reasonUnproven, "before this object was created")
+	l.declare("db", -365*24*time.Hour, nil).wantDecision(whenEmpty)
+}
+
 // No first decision of any kind is made from a status that says nothing about
 // the repository in the current spec.
 func TestFirstDecision_NeedsACurrentStatus(t *testing.T) {
