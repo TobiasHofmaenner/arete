@@ -248,10 +248,108 @@ func TestClaimSlot_CountsJobsBeingCreated(t *testing.T) {
 	if wait := r.claimSlot(context.Background(), b, time.Now()); wait == nil {
 		t.Fatal("the slot was given away twice")
 	}
-	r.queue.started(a.UID)
+	r.queue.started(a.UID, false)
 	if wait := r.claimSlot(context.Background(), b, time.Now()); wait != nil {
 		t.Fatalf("the reservation was not given back: %+v", wait)
 	}
+}
+
+// wokenNow empties the channel that asks for a reconcile and returns the names.
+func wokenNow(r *BackupRepositoryReconciler) []string {
+	var names []string
+	for {
+		select {
+		case e := <-r.listings.wake: // both queues use the same one
+			names = append(names, e.Object.GetName())
+		default:
+			return names
+		}
+	}
+}
+
+// The end of a Job wakes the next repository. A slot that is given back
+// without a Job has no such event, and the queue must not stand still.
+func TestValidationQueue_HandsOnASlotWithoutAJob(t *testing.T) {
+	repos := map[string]*aretev1alpha1.BackupRepository{
+		"a": namedRepository("a", 3*time.Hour), "b": namedRepository("b", 2*time.Hour), "c": namedRepository("c", time.Hour),
+	}
+	newQueue := func(t *testing.T, refuse *bool) *BackupRepositoryReconciler {
+		r := startController(t, repos["a"].DeepCopy(), repos["b"].DeepCopy(), repos["c"].DeepCopy())
+		r.queue.wake = r.listings.wake
+		r.MaxConcurrentValidations = 1
+		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if *refuse && isJob(obj) {
+					return errors.New("exceeded quota")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
+		return r
+	}
+
+	t.Run("every Job is refused", func(t *testing.T) {
+		refuse := true
+		r := newQueue(t, &refuse)
+		// All three wait for the slot that another repository holds.
+		r.queue.starting = map[types.UID]struct{}{"other": {}}
+		for _, name := range []string{"c", "a", "b"} {
+			askE2(r, repos[name])
+		}
+		if got := r.queue.front(5); !slices.Equal(got, []string{"a", "b", "c"}) {
+			t.Fatalf("queue: %v", got)
+		}
+		// That one is refused as well. Everybody gets a chance, once.
+		r.queue.started("other", false)
+		var order []string
+		for next := wokenNow(r); len(next) > 0; next = wokenNow(r) {
+			order = append(order, next...)
+			if len(order) > 5 {
+				t.Fatalf("the repositories wake each other for ever: %v", order)
+			}
+			askE2(r, repos[next[0]])
+		}
+		if !slices.Equal(order, []string{"a", "b", "c"}) {
+			t.Errorf("woken: %v, want a, b, c", order)
+		}
+
+		// The next one in line can start a Job, and nobody else is asked.
+		refuse = false
+		askE2(r, repos["b"])
+		if got := wokenNow(r); countJobs(t, r) != 1 || len(got) != 0 {
+			t.Errorf("%d Jobs, woken %v", countJobs(t, r), got)
+		}
+	})
+
+	t.Run("a sampled retrieval waits for the listing", func(t *testing.T) {
+		refuse := false
+		r := newQueue(t, &refuse)
+		r.MaxConcurrentValidations = 2
+		r.queue.waiting = map[string]queueTicket{"b": {since: time.Now()}}
+		sampled := e3Repository(newFakeS3(t), "sampled", 3)
+		out := r.processE3(t.Context(), sampled, func() (*fullListing, error) { return nil, errListingQueued },
+			time.Time{}, false, true)
+		if out.wait == nil || out.wait.reason != waitListingPending {
+			t.Fatalf("got wait %+v", out.wait)
+		}
+		if got := wokenNow(r); !slices.Equal(got, []string{"b"}) {
+			t.Errorf("woken: %v, want b", got)
+		}
+	})
+
+	// It was woken because a Job ended, and does not want the slot any more.
+	t.Run("the first in the queue leaves it", func(t *testing.T) {
+		refuse := false
+		r := newQueue(t, &refuse)
+		r.queue.waiting = map[string]queueTicket{"a": {since: t0}, "b": {since: t1}}
+		if err := r.Delete(t.Context(), namedRepository("a", 0)); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, "a")
+		if got := wokenNow(r); !slices.Equal(got, []string{"b"}) {
+			t.Errorf("woken: %v, want b", got)
+		}
+	})
 }
 
 func TestRunningValidations(t *testing.T) {

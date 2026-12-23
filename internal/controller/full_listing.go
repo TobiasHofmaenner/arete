@@ -115,12 +115,17 @@ func (q *listingQueue) leave(name string) {
 		return
 	}
 
-	next := &aretev1alpha1.BackupRepository{ObjectMeta: metav1.ObjectMeta{Name: q.waiting[0]}}
+	wakeUp(q.wake, q.waiting[0])
+}
+
+// wakeUp asks for a reconcile of the named repository. It never blocks: when
+// the channel is full, the repository still gets its turn, on its next regular
+// probe.
+func wakeUp(wake chan<- event.GenericEvent, name string) {
+	br := &aretev1alpha1.BackupRepository{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	select {
-	case q.wake <- event.GenericEvent{Object: next}:
+	case wake <- event.GenericEvent{Object: br}:
 	default:
-		// Never block here. Without the wake-up the repository still gets its
-		// turn, on its next regular probe.
 	}
 }
 

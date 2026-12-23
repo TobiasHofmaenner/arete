@@ -1598,11 +1598,14 @@ func (r *BackupRepositoryReconciler) mapSecretToRepositories(
 //   - Watches(): a Job that stopped running: wakes the repositories whose
 //     turn it is under the cluster-wide limit (nextInQueue).
 //   - Watches()— Secret create/update/delete via mapSecretToRepositories.
-//   - Channel: a repository whose turn for the full listing has come.
+//   - Channel: a repository whose turn for the full listing has come, or that
+//     is first in the queue when a validation slot was given back.
 //   - Periodic — Result{RequeueAfter: probeInterval} from each Reconcile.
 func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Room for one wake-up per worker, since every reconcile can send one.
-	r.listings.wake = make(chan event.GenericEvent, maxConcurrentRepositories)
+	// Room for the wake-ups of all workers. A reconcile sends one when its turn
+	// for the listing ends, and up to one per level when it gives back a slot.
+	r.listings.wake = make(chan event.GenericEvent, 4*maxConcurrentRepositories)
+	r.queue.wake = r.listings.wake
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aretev1alpha1.BackupRepository{},
 			builder.WithPredicates(predicate.Or(

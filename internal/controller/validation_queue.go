@@ -132,6 +132,11 @@ type validationQueue struct {
 	// starting holds the repositories (by UID) that were given a slot and are
 	// creating their Job. They count as running until that is done.
 	starting map[types.UID]struct{}
+
+	// wake is the channel of listingQueue.wake. A Job that ends wakes the next
+	// repositories by itself (nextInQueue). It is needed when a slot becomes
+	// available without such an event.
+	wake chan<- event.GenericEvent
 }
 
 // before reports whether ticket a (of repository an) goes before ticket b:
@@ -158,19 +163,36 @@ func (q *validationQueue) ahead(name string, t queueTicket) int {
 	return n
 }
 
-// leave removes a repository from the queue.
+// leave removes a repository from the queue. It may have been woken for a free
+// slot that it no longer wants, so the next one is asked.
 func (q *validationQueue) leave(name string) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	_, waited := q.waiting[name]
 	delete(q.waiting, name)
+	q.mu.Unlock()
+	if waited {
+		q.wakeNext()
+	}
 }
 
 // started gives back the reservation made by claimSlot. By now the Job exists
-// and counts by itself, or it could not be created.
-func (q *validationQueue) started(uid types.UID) {
+// and counts by itself. If it could not be created, the next repository is
+// asked. A repository leaves the queue when it asks, so this comes to an end
+// also when the Jobs of all of them are refused.
+func (q *validationQueue) started(uid types.UID, jobExists bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	delete(q.starting, uid)
+	q.mu.Unlock()
+	if !jobExists {
+		q.wakeNext()
+	}
+}
+
+// wakeNext lets the first waiting repository ask for a slot again.
+func (q *validationQueue) wakeNext() {
+	for _, name := range q.front(1) {
+		wakeUp(q.wake, name)
+	}
 }
 
 // front returns the names of the first n waiting repositories, in order.
@@ -213,7 +235,7 @@ func (r *BackupRepositoryReconciler) startValidation(
 		return
 	}
 	if out.wait = r.claimSlot(ctx, br, since); out.wait == nil {
-		defer r.queue.started(br.UID)
+		defer func() { r.queue.started(br.UID, out.jobActive) }()
 		err := create()
 		switch {
 		case err == nil:
