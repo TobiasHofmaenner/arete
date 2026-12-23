@@ -61,19 +61,56 @@ jobs:
           KIND_NODE_IMAGE: ${{ matrix.node-image }}
         run: make test-e2e
 
-  # One check with a fixed name for branch protection. It runs even if the
-  # matrix failed or was cancelled, because a skipped check counts as passed.
+  # The same validators without a cluster. It is quicker and tries more faults.
+  validators:
+    name: validators
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/test-e2e.yml
+
+      # The binaries that arete runs, and the S3 server of the e2e tests. The
+      # versions come from the files that pin them.
+      - name: Take the programs out of their images
+        run: |
+          mkdir -p bin
+          copy() { docker cp "$(docker create "$1" none):$2" bin/; }
+          copy "restic/restic:$(sed -n '/restic\/restic$/{n;s/.*tag: "\([^"]*\)".*/\1/p}' dist/chart/values.yaml)" /usr/bin/restic
+          copy "$(grep -o 'ghcr.io/wal-g/cnpg-plugin-wal-g:[^ ]*' validators/walg/Dockerfile)" /usr/local/bin/wal-g
+          copy "$(grep -o 'versity/versitygw:[^"]*' test/e2e/objects_test.go)" /usr/local/bin/versitygw
+
+      # The runner image contains a PostgreSQL server.
+      - name: Test arete with the real validators
+        run: PATH="${PWD}/bin:${PATH}" make test-validators
+
+  # One check with a fixed name for branch protection. It runs even if another
+  # job failed or was cancelled, because a skipped check counts as passed.
   e2e:
     name: e2e
-    needs: test-e2e
+    needs: [test-e2e, validators]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Check the result of every Kubernetes version
+      - name: Check the result of every job
         env:
-          RESULT: ${{ needs.test-e2e.result }}
+          E2E: ${{ needs.test-e2e.result }}
+          VALIDATORS: ${{ needs.validators.result }}
         run: |
-          echo "e2e tests: ${RESULT}"
-          test "${RESULT}" = success
+          echo "e2e tests: ${E2E}, validators: ${VALIDATORS}"
+          test "${E2E}" = success
+          test "${VALIDATORS}" = success

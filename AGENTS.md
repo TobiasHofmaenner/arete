@@ -83,6 +83,13 @@ make lint-chart   # Lint the chart and validate the rendered manifests
 make test-alerts  # Unit-test the alerting rules
 ```
 
+**After editing a validation Job or the code that reads its result, and after updating restic or wal-g:**
+```
+make test-validators  # Run them against sound and damaged repositories, without a cluster
+```
+It needs restic, wal-g and versitygw in `PATH` and an installed PostgreSQL server.
+The job `validators` in `.github/workflows/test-e2e.yml` shows where to get them.
+
 ## CLI Commands Cheat Sheet
 
 ### Create API (your own types)
