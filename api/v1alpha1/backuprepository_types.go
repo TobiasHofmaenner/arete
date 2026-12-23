@@ -485,6 +485,11 @@ const (
 	// an hour, then as WALSegmentsMissing.
 	ReasonWALNotYetArchived = "WALNotYetArchived"
 
+	// ReasonTimelineStartUnknown: no WAL is missing as far as the names tell,
+	// but they do not show in which segment a timeline begins. Segments missing
+	// there would go unnoticed.
+	ReasonTimelineStartUnknown = "TimelineStartUnknown"
+
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)
 	ReasonLayerTwoNotYetAvailable = "LayerTwoNotYetAvailable"
 )

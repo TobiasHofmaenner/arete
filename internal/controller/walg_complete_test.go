@@ -63,6 +63,18 @@ func (w walgRepo) history(timeline uint32, at time.Time) {
 	w.put(fmt.Sprintf("%s/wal_005/%08X.history.br", walgPrefix, timeline), "history", at)
 }
 
+// partial archives the segment in which a standby left the given timeline.
+func (w walgRepo) partial(timeline uint32, n uint64, at time.Time) {
+	w.put(walgPrefix+"/wal_005/"+segName(timeline, n)+".partial.br", "wal", at)
+}
+
+// promote archives what PostgreSQL does when a standby is promoted in the
+// middle of segment n and continues on the given timeline.
+func (w walgRepo) promote(timeline uint32, n uint64, at time.Time) {
+	w.partial(timeline-1, n, at)
+	w.history(timeline, at)
+}
+
 // backup stores a complete base backup that starts in the middle of segment
 // from and ends in the middle of segment to. extra is added to the sentinel.
 func (w walgRepo) backup(timeline uint32, from, to uint64, at time.Time, extra string) string {
@@ -270,7 +282,7 @@ func TestWalgCheck(t *testing.T) {
 		{
 			name: "a timeline switch",
 			change: func(w walgRepo) {
-				w.put(seg("000000010000000000000015.partial.br"), "x", t1)
+				w.partial(1, 21, t1)
 				w.history(2, t1)
 				w.wal(2, 21, 30, t1)
 			},
@@ -300,6 +312,7 @@ func TestWalgCheck(t *testing.T) {
 		{
 			name: "an old primary that archived on is ignored",
 			change: func(w walgRepo) {
+				w.partial(1, 15, t1)
 				w.history(2, t1)
 				w.wal(2, 15, 18, t1)
 				w.wal(1, 40, 41, t1)
@@ -379,6 +392,146 @@ func TestWalgCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+// After a failover the former primary may go on archiving for a while, and its
+// segments then lie next to those of the new timeline. A restore does not read
+// them, so they must not stand in for segments missing at the beginning of the
+// new timeline. Only a .partial file shows in the names where that is.
+func TestWalgCheck_WhereATimelineBegins(t *testing.T) {
+	cases := []struct {
+		name     string
+		archive  func(w walgRepo)
+		status   metav1.ConditionStatus
+		reason   string
+		fragment string
+	}{
+		// Failovers that lost nothing.
+		{
+			name: "failover, the former primary is gone",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t1)
+				w.wal(2, 16, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000002000000000000001E",
+		},
+		{
+			name: "failover, the former primary completed its last segments",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 20, t0)
+				w.promote(2, 16, t1)
+				w.wal(2, 16, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000002000000000000001E",
+		},
+		{
+			name: "failover exactly between two segments, which leaves no .partial",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.history(2, t1)
+				w.wal(2, 16, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000002000000000000001E",
+		},
+		{
+			name: "two failovers",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t0)
+				w.wal(2, 16, 22, t0)
+				w.promote(3, 23, t1)
+				w.wal(3, 23, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000003000000000000001E",
+		},
+		{
+			name: "two failovers, both former primaries completed their last segments",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 18, t0)
+				w.promote(2, 16, t0)
+				w.wal(2, 16, 25, t0)
+				w.promote(3, 23, t1)
+				w.wal(3, 23, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000003000000000000001E",
+		},
+		{
+			name: "two failovers within one segment",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 17, t0)
+				w.promote(2, 16, t0)
+				w.promote(3, 16, t1)
+				w.wal(3, 16, 30, t1)
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000003000000000000001E",
+		},
+
+		// Segments missing at the beginning of a timeline.
+		{
+			// Timeline 2 begins in segment 16, which was lost.
+			name: "hidden by the former primary",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 20, t0)
+				w.history(2, t1)
+				w.wal(2, 17, 30, t1)
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown, fragment: "where timeline 00000002 begins",
+		},
+		{
+			name: "hidden by the former primary, which ended just before the first one present",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 16, t0)
+				w.promote(2, 15, t1)
+				w.wal(2, 17, 30, t1)
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown, fragment: "where timeline 00000002 begins",
+		},
+		{
+			name: "hidden on a timeline that has been left as well",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 20, t0)
+				w.promote(2, 16, t0)
+				w.wal(2, 17, 22, t0)
+				w.promote(3, 23, t1)
+				w.wal(3, 23, 30, t1)
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown, fragment: "where timeline 00000002 begins",
+		},
+		{
+			name: "not hidden",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t1)
+				w.wal(2, 18, 30, t1)
+			},
+			status: condIsFalse, reason: aretev1alpha1.ReasonWALSegmentsMissing,
+			fragment: "WAL segments 000000010000000000000010 to 000000010000000000000011 (2) are missing",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWalgRepo(t)
+			w.backup(1, 5, 7, t0, "")
+			tc.archive(w)
+			wantCheck(t, w.check(t2), tc.status, tc.reason, tc.fragment)
+		})
+	}
+
+	t.Run("a base backup on the new timeline settles it", func(t *testing.T) {
+		w := newWalgRepo(t)
+		w.backup(1, 5, 7, t0, "")
+		w.wal(1, 5, 20, t0)
+		w.history(2, t1)
+		w.wal(2, 17, 30, t1)
+		got := w.check(t2)
+		wantCheck(t, got, condIsUnknown, aretev1alpha1.ReasonTimelineStartUnknown, "The next base backup settles this")
+		if got.settled {
+			t.Error("the next probe has to look at it again")
+		}
+		w.backup(2, 28, 29, t2, "")
+		wantCheck(t, w.check(t2), condIsTrue, aretev1alpha1.ReasonProbeSucceeded, "base_00000002000000000000001C")
+	})
 }
 
 // A repository is written to while it is checked. None of this is a fault.

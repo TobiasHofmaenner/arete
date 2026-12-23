@@ -52,7 +52,9 @@ of the GitHub release.
   can turn red after the upgrade. Until its first check it is `Unknown`, and
   `Healthy` with it. The message names what is missing. Databases with WAL
   segments of another size than 16 MB need `WALG_PG_WAL_SIZE` in
-  `spec.s3.extraEnv`.
+  `spec.s3.extraEnv`. When a former primary archives on after a failover, the
+  names may not show where the new timeline begins. The condition is then `Unknown`
+  with the reason `TimelineStartUnknown` until the next base backup.
 - Alert `AreteBackupIncomplete` (critical) for that condition.
 - `status.observedNewestWALSegment` and metric
   `arete_newest_wal_segment_age_seconds`: the last archived WAL segment. Its age

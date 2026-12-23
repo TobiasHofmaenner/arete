@@ -384,13 +384,18 @@ type archivedSegment struct {
 type walgArchive struct {
 	segments  []archivedSegment
 	histories map[uint32]time.Time
+	// partials holds the segments archived with the suffix .partial. A standby
+	// that is promoted in the middle of a segment leaves its unfinished copy on
+	// the old timeline under this name, and the new timeline begins with the
+	// same segment.
+	partials map[walgSegment]bool
 }
 
 // archive lists wal_005/ from the given segment on. Later timelines sort
 // behind it, so the listing holds everything a restore from there can read,
 // and nothing older. A repository can hold many more segments than that.
 func (s walgStore) archive(ctx context.Context, from walgSegment) (walgArchive, error) {
-	out := walgArchive{histories: map[uint32]time.Time{}}
+	out := walgArchive{histories: map[uint32]time.Time{}, partials: map[walgSegment]bool{}}
 	// StartAfter excludes an exact match, which a segment stored without a
 	// suffix would be. One digit less starts at most 15 segments early.
 	first := from.String()
@@ -403,6 +408,8 @@ func (s walgStore) archive(ctx context.Context, from walgSegment) (walgArchive, 
 		} else if m := walgHistoryPattern.FindStringSubmatch(name); m != nil && slices.Contains(walgExtensions, m[2]) {
 			timeline, _ := strconv.ParseUint(m[1], 16, 32)
 			out.histories[uint32(timeline)] = obj.LastModified
+		} else if seg, ok := parseWalgSegment(strings.Replace(name, ".partial", "", 1)); ok {
+			out.partials[seg] = true
 		}
 	})
 	return out, err
@@ -430,6 +437,7 @@ type walgContinuity struct {
 	broken      []string // evidence that a restore fails or stops early
 	pending     []string // WAL the backup needs that may still be on its way
 	late        []string // other files that may still be on their way
+	unproven    string   // why the names do not show everything, "" if they do
 	first, last walgSegment
 	count       int // segments present from first to last
 }
@@ -445,7 +453,8 @@ type walgContinuity struct {
 // timeline begins, and that is encrypted. The lowest segment present is taken
 // instead, and any older timeline may supply a segment before it. This never
 // invents a gap, but overlooks one that a former primary covered by archiving
-// on after a failover.
+// on after a failover. Where that is possible, the result is unproven (see
+// unprovenStart).
 func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walgContinuity, error) {
 	first := span.start / size
 	finish := max(first, (max(span.finish, 1)-1)/size)
@@ -532,7 +541,58 @@ func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walg
 	if next <= finish {
 		gap(finish, span.completed, "")
 	}
+	if timeline := a.unprovenStart(span.timeline, target, size); timeline != 0 {
+		out.unproven = fmt.Sprintf("the names in the archive do not show where timeline %08X begins, because an older "+
+			"timeline was archived beyond that point; WAL missing at its beginning would go unnoticed", timeline)
+	}
 	return out, nil
+}
+
+// unprovenStart returns the first timeline behind from, up to target, of which
+// the names do not show where it begins, or 0.
+//
+// Normally the older timeline ends where the new one begins, and segments lost
+// at the beginning leave a gap. A former primary that archives on after a
+// promotion fills this gap with segments of the old timeline, which a restore
+// cannot use. There are two signs that it did:
+//   - It has a segment at or behind the lowest one of the new timeline. That is
+//     harmless if the .partial file of the promotion shows that the new timeline
+//     begins just there.
+//   - It has completed a segment in which a standby was promoted (.partial), and
+//     no newer timeline has that segment.
+func (a walgArchive) unprovenStart(from, target uint32, size uint64) uint32 {
+	lowest := map[uint32]uint64{}    // the lowest segment present of each timeline
+	newest := map[uint64]uint32{}    // the newest timeline that has each segment
+	for _, seg := range a.segments { // older timelines come first
+		if seg.timeline > target {
+			break
+		}
+		n := seg.number(size)
+		if _, ok := lowest[seg.timeline]; !ok {
+			lowest[seg.timeline] = n
+		}
+		newest[n] = seg.timeline
+	}
+	for timeline := from + 1; timeline <= target; timeline++ {
+		begin, ok := lowest[timeline]
+		if !ok {
+			continue // nothing was archived on it
+		}
+		shown := false
+		for old := from; old < timeline; old++ {
+			shown = shown || a.partials[walgSegmentAt(old, begin, size)]
+		}
+		for _, old := range a.segments {
+			if old.timeline >= timeline {
+				break
+			}
+			n := old.number(size)
+			if n >= begin && !shown || n < begin && a.partials[old.walgSegment] && newest[n] == old.timeline {
+				return timeline
+			}
+		}
+	}
+	return 0
 }
 
 // orphanTimeline returns the timeline whose history file is missing if files
