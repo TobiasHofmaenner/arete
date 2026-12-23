@@ -10,9 +10,9 @@ Greek ἀρετή — *excellence at fulfilling one's purpose*. A backup's *aret
 
 Alpha, but functionally complete. As of v0.5.x:
 
-- E1–E4 validation all shipped and running in production against real wal-g + restic repositories
+- E1–E4 validation for wal-g and restic repositories
 - `BackupRepository` (core) and `BackupRepositoryConditional` (the consumer-side decision driver) CRDs both live
-- Prometheus metrics, PrometheusRule alerts, and a Grafana dashboard ship with the chart
+- Prometheus metrics, and PrometheusRule alerts in the chart
 - One validator container image per format: `arete-validator-walg` (built here) and the upstream `restic/restic` image
 
 Format coverage today: **wal-g**, **restic**. Others (e.g. `barman-cloud`) can be added by following the same pattern (an image + per-format job command builder) without touching core controller logic.
@@ -34,7 +34,6 @@ Beyond per-level validation, arete:
 - **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_newest_wal_segment_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`, `arete_validation_waiting_since_timestamp_seconds`, `arete_validation_valid_until_timestamp_seconds`
 - **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validations that fail, expire or cannot run, and E4 throughput regression
 - **Emits Kubernetes Events** when the state of a repository changes
-- **Ships a Grafana dashboard** consuming all of the above
 - **Optionally drives downstream resources** via `BackupRepositoryConditional` — pick one of several manifests based on observed BR state (e.g., a Postgres cluster bootstraps via recovery vs initdb depending on whether backups exist)
 
 ### Full listings
@@ -159,7 +158,7 @@ There is no fourth state. No `ignoreErrors`, no `skipMetadataValidation`, no `pa
 In scope:
 - S3 / S3-compatible backup repositories (MinIO, AWS S3, Ceph RGW, R2, B2, etc.)
 - Format-aware validation for `wal-g` and `restic` today (`barman-cloud` and others extensible)
-- E1–E4 monitoring with Prometheus metrics + Grafana dashboard
+- E1–E4 monitoring with Prometheus metrics and alerts
 - Conditional materialization of downstream resources via `BackupRepositoryConditional`
 
 Out of scope:
@@ -217,7 +216,7 @@ spec:
   expectedSizeBudget: 100Gi             # optional → SizeWithinBudget condition
 ```
 
-Status surfaces conditions (`Reachable`, `BucketSecurityValid`, `BackupCurrent`, `MetadataValid`, `SampledIntegrityValid`, `FullRetrievalCompleted`, `SizeWithinBudget`, plus rollups `ProbeHealthy`, `ValidationHealthy`, `Healthy`) and structured fields under `claimedLatestBackup`, `observedInventory`, `lastFullRetrieval`, etc.
+Status surfaces conditions (`Reachable`, `BucketSecurityValid`, `BackupCurrent`, `MetadataValid`, `BackupComplete` (wal-g), `SampledIntegrityValid`, `FullRetrievalCompleted`, `SizeWithinBudget`, plus rollups `ProbeHealthy`, `ValidationHealthy`, `Healthy`) and structured fields under `claimedLatestBackup`, `observedInventory`, `lastFullRetrieval`, etc.
 
 `kubectl get br` default columns:
 
@@ -340,9 +339,7 @@ Every reconcile cycle publishes:
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 13 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
-
-A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
+- `PrometheusRule` with alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.enable` and `prometheus.rules.enable`)
 
 ## Validation Jobs
 
@@ -415,15 +412,14 @@ The `BackupRepositoryConditional` controller cooperates with this: when a BR's `
 
 ## Design rationale
 
-Summary (full reasoning in the project's ADRs, particularly ADR-022 and ADR-023):
-
-- **S3-only** — focused; constraint enables clean code
-- **Two CRDs** — separates observation (`BackupRepository`) from downstream derivation (`BackupRepositoryConditional`)
-- **Four E-levels of validation** — cheap monitoring (E1, E2) is always on; deep retrieval (E3, E4) is opt-in
-- **Format validators are real binaries shipped by arete** — validation matches restoration; no silent drift between the validator's view and what restore would actually see
-- **Always-latest validator** — doubles as a forward-compatibility canary for producer upgrades
-- **Strict contract** — no escape hatches, no soft-fail tier
-- **BRC variants reference manifests, not embed them** — keeps source files schema-validatable in IDEs; Kustomize bridge handles the wrap
+- **S3 only.** One interface to the store means that the checks arete makes itself (reachability, age, inventory, completeness) work the same way for every format.
+- **Two CRDs.** `BackupRepository` only observes, and `BackupRepositoryConditional` acts on what was observed. A repository can be validated without anything depending on it, and only users of the second kind have to grant arete the right to create other objects.
+- **Four levels of validation.** Each level proves more and costs more than the one before. E1 and E2 read little and are mandatory. E3 and E4 read backup data, up to all of it, so each repository has to ask for them. E4 can also run only when it is started by hand.
+- **The validator is the program that restores.** arete runs `wal-g` and `restic` themselves instead of parsing the formats on its own. Otherwise arete could accept a repository that the tool cannot read.
+- **Current validator versions, the same for every repository.** A repository that a newer tool can no longer read shows up in arete before the producer is upgraded. With a version per repository, a problem could be hidden by staying on the old one.
+- **Strict contract.** A setting that ignores errors or pauses validation gets forgotten, and from then on a broken repository looks guarded. An object that is deleted makes no such promise.
+- **Restore or initialise is decided from the repository.** What a database has to do on its first start depends on whether a backup exists at that moment. A manifest that states it has to be edited in an emergency, and with the wrong choice an empty database starts although there is a backup.
+- **Variants are referenced, not embedded.** A manifest in a file of its own can be checked against its schema by an editor or in CI. Kustomize puts it into a ConfigMap.
 
 ## Install
 

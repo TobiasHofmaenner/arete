@@ -227,6 +227,8 @@ of the GitHub release.
   metric kept its last value.
 - The API server refused the `BackupRepository` example in the README, because
   `7d` is not a duration, and both samples in `config/samples`.
+- The README announced a Grafana dashboard that does not exist, and referred to
+  design documents that are not public.
 
 ### Security
 
