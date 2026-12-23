@@ -99,6 +99,32 @@ backupRepositoryConditional:
     - apiGroups: ["volsync.backube"]
       resources: ["replicationdestinations", "replicationsources"]
 
+# [VALIDATION JOBS]: The Jobs the controller starts for E2 metadata
+# validation, E3 sampled retrieval and E4 full retrieval.
+validationJobs:
+  # How many validation Jobs may run in the cluster at the same time, from 1 to
+  # 64. Repositories that are due wait for a free slot: a validation forced
+  # through an annotation goes first, then the one that has waited longest.
+  # What waits is exported as arete_validation_waiting_since_timestamp_seconds
+  # and raises the alert AreteValidationWaiting after two hours.
+  maxConcurrent: 4
+  # Requests and limits of the validator container.
+  #
+  # restic holds the index of the whole repository in memory: about 0.4 KiB per
+  # blob on top of 55 MiB (measured with restic 0.18.1). 2Gi is enough for more
+  # than four million blobs. A validator that needs more is stopped, and the
+  # repository is reported as not verified (reason ValidatorOutOfMemory), never
+  # as invalid. Raise the limit when that happens. The minimum is 128Mi.
+  #
+  # There is no CPU limit on purpose. It would only make validations slower and
+  # hold the repository lock for longer.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 2Gi
+
 # [VALIDATOR IMAGES]: Per-format images the controller spawns as Jobs for
 # E2 metadata validation, E3 sampled retrieval, and E4 full retrieval.
 #

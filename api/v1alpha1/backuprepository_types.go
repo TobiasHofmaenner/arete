@@ -212,9 +212,14 @@ type BackupRepositorySpec struct {
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 1d and 30d when set"
 	FullRetrievalInterval *metav1.Duration `json:"fullRetrievalInterval,omitempty"`
 
-	// fullRetrievalStorageClass is the StorageClass arete uses for the PVC
-	// that streams E4 downloads. Should match the customer's actual restore
-	// storage class so the throughput metric is an honest dress rehearsal.
+	// fullRetrievalStorageClass is the StorageClass of the volume an E4 Job
+	// writes to. Kubernetes provisions the volume for each run and deletes it
+	// with the Job's pod, ten minutes after the run at the latest. The class
+	// must provision volumes dynamically and should have the reclaim policy
+	// Delete: with Retain every run leaves a released volume, including
+	// restored data after a run that was stopped. Should match the
+	// customer's actual restore storage class so the throughput metric is an
+	// honest dress rehearsal.
 	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
 	// E4 is requested but this is unset.
@@ -222,9 +227,9 @@ type BackupRepositorySpec struct {
 	// +kubebuilder:validation:MinLength=1
 	FullRetrievalStorageClass *string `json:"fullRetrievalStorageClass,omitempty"`
 
-	// fullRetrievalPVCSize is the size of the PVC arete provisions for the
-	// E4 Job. Sized for the largest single object only (per-chunk delete keeps
-	// steady-state usage at one object's worth, regardless of repo size).
+	// fullRetrievalPVCSize is the size of the volume of an E4 Job. Sized for
+	// the largest single object only (per-chunk delete keeps steady-state
+	// usage at one object's worth, regardless of repo size).
 	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
 	// E4 is requested but this is unset. Bounded to [1Gi, 100Gi].
@@ -418,6 +423,12 @@ const (
 	ReasonSampledIntegrityFailed   = "SampledIntegrityFailed"
 	ReasonFullRetrievalFailed      = "FullRetrievalFailed"
 	ReasonValidatorImageMissing    = "ValidatorImageMissing"
+
+	// E2-E4 runs that were stopped before the validator gave an answer: it was
+	// killed for its memory use, or the Job reached its deadline. That says
+	// nothing about the repository and is reported as Unknown.
+	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
+	ReasonValidationDeadlineExceeded = "ValidationDeadlineExceeded"
 
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)
 	ReasonLayerTwoNotYetAvailable = "LayerTwoNotYetAvailable"

@@ -27,9 +27,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -67,6 +65,10 @@ func e3JobName(br *aretev1alpha1.BackupRepository) string {
 	return fmt.Sprintf("%s-%s", base, short)
 }
 
+// errNoSample says that a sampled retrieval cannot start yet, because there is
+// no full listing to draw the sample from.
+var errNoSample = errors.New("no listing to draw the sample from")
+
 // listFunc returns the full listing made in this reconcile, and makes it on
 // the first call. The error is errListingQueued or errListingHeldBack when
 // the repository may not be listed now.
@@ -79,56 +81,22 @@ type listFunc func() (*fullListing, error)
 func (r *BackupRepositoryReconciler) spawnE3Job(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 ) (*batchv1.Job, error) {
-	image, err := r.validatorImageFor(br.Spec.Format)
-	if err != nil {
-		return nil, err
-	}
-
 	cmd, args, env, err := e3CommandArgsEnv(br, list)
 	if err != nil {
 		return nil, err
 	}
-
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      e3JobName(br),
-			Namespace: br.Spec.S3.CredentialsSecret.Namespace,
-			Labels: map[string]string{
-				labelOwnerName: br.Name,
-				labelLevel:     labelLevelE3,
-			},
-		},
-		Spec: batchv1.JobSpec{
-			TTLSecondsAfterFinished: new(int32(600)),
-			BackoffLimit:            new(int32(0)),
-			ActiveDeadlineSeconds:   new(int64(jobActiveDeadline.Seconds())),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy:   corev1.RestartPolicyNever,
-					SecurityContext: restrictedPodSecurityContext(),
-					Containers: []corev1.Container{{
-						Name:            validatorContainerName,
-						Image:           image,
-						Command:         cmd,
-						Args:            args,
-						SecurityContext: restrictedContainerSecurityContext(),
-						Env:             env,
-					}},
-				},
-			},
-		},
+	job, err := r.newValidationJob(br, validatorRun{
+		level:    labelLevelE3,
+		jobName:  e3JobName(br),
+		command:  cmd,
+		args:     args,
+		env:      env,
+		deadline: jobActiveDeadline,
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if err := controllerutil.SetControllerReference(br, job, r.Scheme); err != nil {
-		return nil, fmt.Errorf("set owner reference: %w", err)
-	}
-	if err := r.Create(ctx, job); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return job, nil
-		}
-		return nil, fmt.Errorf("create job: %w", err)
-	}
-	return job, nil
+	return job, r.submitValidationJob(ctx, job)
 }
 
 // e3CommandArgsEnv builds per-format Job invocation parameters.
@@ -148,7 +116,7 @@ func e3CommandArgsEnv(
 	case aretev1alpha1.BackupFormatWalg:
 		listing, err := list()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("pick wal samples: %w", err)
+			return nil, nil, nil, fmt.Errorf("%w: %w", errNoSample, err)
 		}
 		samples := listing.walSample
 		if len(samples) == 0 {

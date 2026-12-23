@@ -26,7 +26,7 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 | **E1** | Existence: bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`. Separately, an inventory of the repository (object count + total bytes + oldest/newest) | Probe: trivial (a few small LISTs). Inventory: one LIST request per 1000 objects, see [Full listings](#full-listings) | Always on (`probeInterval`; inventory: `metadataValidationInterval`) |
 | **E2** | Metadata validation — the format's own validator accepts the metadata as well-formed (`wal-g backup-list`, `restic check`) | Low (small reads) | Always on (`metadataValidationInterval`) |
 | **E3** | Sampled retrieval — random subset of objects fully downloaded, decrypted, and verified. **Bounded by fixed object count, not percent**, so cost stays scale-invariant | Bandwidth: bounded by `sampledRetrievalObjects` | Opt-in (`sampledRetrievalInterval`) |
-| **E4** | Full retrieval — full restore-grade read written to a customer-specified PVC, throughput measured. Doubles as RTO performance baseline | Bandwidth: 100% of repo | Opt-in (`fullRetrievalInterval`) |
+| **E4** | Full retrieval: full restore-grade read written to a volume of a customer-specified StorageClass, throughput measured. Doubles as RTO performance baseline | Bandwidth: 100% of repo | Opt-in (`fullRetrievalInterval`) |
 
 Beyond per-level validation, arete:
 
@@ -224,12 +224,37 @@ Every reconcile cycle publishes:
 | `arete_inventory_bytes{br,format}` | Gauge | Repo size tracking |
 | `arete_inventory_timestamp_seconds{br,format}` | Gauge | When the inventory was taken (Unix time); 0 if there is none. `time() - x` is its age |
 | `arete_condition_state{br,format,condition}` | Gauge | 1 / 0 / -1 per condition (universal alert input) |
+| `arete_validation_waiting_since_timestamp_seconds{br,format,level,reason}` | Gauge | Since when a due validation has been waiting to start, and why. Absent when none waits |
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 10 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validation halt, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
+- `PrometheusRule` with 11 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validation halt, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
 
 A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
+
+## Validation Jobs
+
+E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owned by the `BackupRepository`.
+
+**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). The number of running Jobs is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation waits, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
+
+| Reason | Meaning |
+|---|---|
+| `LimitReached` | All slots are in use, the free ones belong to repositories that have waited longer, or the running Jobs could not be counted |
+| `RepositoryBusy` | Another validation of the same repository runs or comes first |
+| `ListingPending` | A sampled retrieval of a wal-g repository needs a [full listing](#full-listings), and other repositories are listed first or the last attempt failed |
+| `StartFailed` | The Job could not be created (quota, admission, missing image or incomplete spec); the controller log has the error |
+| `CredentialsUnavailable` | The credentials Secret is missing or incomplete |
+
+The alert `AreteValidationWaiting` fires after two hours.
+
+**Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
+
+**Runs without a verdict.** A validator that is killed for its memory use, or stopped at the deadline of its Job (30 minutes, one hour for E4), has not judged the repository. The condition becomes `Unknown` with reason `ValidatorOutOfMemory` or `ValidationDeadlineExceeded`, or stays `False` if the last completed run had found a problem. A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+
+**Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
+
+**Pod security.** The pods meet the `restricted` Pod Security Standard. They also have a read-only root file system (`/tmp` is an `emptyDir`) and no service account token.
 
 ## Operator escape hatches
 
@@ -251,7 +276,7 @@ Annotate a `BackupRepository` to trigger a one-shot E4 (full retrieval) Job, byp
 kubectl annotate br my-repo arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 ```
 
-The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the download PVC) — if either is missing, the spawn is refused loudly in the controller log and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
+The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, the spawn is refused loudly in the controller log and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
 
 The value is recorded in `status.lastForcedE4At` once the resulting E4 Job completes, so the same annotation won't loop. Bump the timestamp to trigger a fresh run.
 

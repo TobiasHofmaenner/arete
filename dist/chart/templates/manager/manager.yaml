@@ -28,6 +28,19 @@ spec:
       containers:
         - name: manager
           args:
+            {{- /*
+              Before the free-form args, so that a flag set there wins. Without
+              the section (an upgrade that reuses older values) the manager's
+              own defaults apply, which are the same.
+            */}}
+            {{- with .Values.validationJobs }}
+            {{- if hasKey . "maxConcurrent" }}
+            - {{ printf "--max-concurrent-validations=%v" .maxConcurrent | quote }}
+            {{- end }}
+            {{- if hasKey . "resources" }}
+            - {{ printf "--validation-job-resources=%s" (toJson (.resources | default dict)) | quote }}
+            {{- end }}
+            {{- end }}
             {{- range .Values.controllerManager.container.args }}
             - {{ . }}
             {{- end }}

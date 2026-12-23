@@ -23,6 +23,15 @@ of the GitHub release.
 - `status.observedInventory.observedAt` and `status.observedLocation`: when the
   inventory was taken, and which repository the status describes.
 - Metric `arete_inventory_timestamp_seconds` and alert `AreteInventoryOutdated`.
+- Chart value `validationJobs.maxConcurrent` (`--max-concurrent-validations`):
+  how many validation Jobs may run in the cluster at the same time, 4 by
+  default, from 1 to 64. The repository that has waited longest goes first.
+- Chart value `validationJobs.resources` (`--validation-job-resources`): requests
+  and limits of the validator containers, by default 100m CPU and 256Mi memory
+  requested and 2Gi memory as the limit.
+- Metric `arete_validation_waiting_since_timestamp_seconds` and alert
+  `AreteValidationWaiting`: a validation is due and has not started, since when
+  and why.
 
 ### Changed
 
@@ -55,6 +64,16 @@ of the GitHub release.
 - A sampled retrieval of a wal-g repository draws its sample from the same
   listing that renews the inventory. If the listing fails, it waits up to an
   hour before the next attempt.
+- A validator that was killed for its memory use, or stopped at the deadline of
+  its Job, reports `Unknown` with the reason `ValidatorOutOfMemory` or
+  `ValidationDeadlineExceeded`. Both were reported as `False`, as if the
+  repository were damaged. A problem that was found before stays `False`.
+- A full retrieval (E4) writes to a volume that Kubernetes creates for the run
+  and deletes with the pod. The claim that earlier versions kept for each
+  repository is removed. `fullRetrievalStorageClass` must provision volumes
+  dynamically.
+- Validator pods have a read-only root file system with an `emptyDir` at `/tmp`,
+  and no service account token.
 
 ### Fixed
 
@@ -62,6 +81,8 @@ of the GitHub release.
   number of objects that was too small, down to zero.
 - An inventory of zero objects is checked again on every probe, so a repository
   that has received data no longer counts as empty until the next inventory.
+- A validator pod that is evicted or drained is replaced within the deadline of
+  the Job. It used to fail the Job and report the repository as invalid.
 
 ### Security
 
