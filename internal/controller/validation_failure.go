@@ -313,8 +313,8 @@ func (r *BackupRepositoryReconciler) explainRejection(
 	job := out.finishedJob
 	if at := br.Status.LastUnreachableAt; at != nil && !at.Before(&job.CreationTimestamp) {
 		out.completedResult = condUnknown(aretev1alpha1.ReasonS3Unreachable, fmt.Sprintf(
-			"the validator failed, and arete could not read from the store either (last at %s), so this says nothing "+
-				"about the repository; %s; %s", stamp(at.Time), out.completedResult.Message, l.proven()))
+			"the validator failed, and arete could not read from the store either (last at %s), so it is not known "+
+				"whether the repository is the reason; %s; %s", stamp(at.Time), out.completedResult.Message, l.proven()))
 		return
 	}
 
