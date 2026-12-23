@@ -1,0 +1,35 @@
+# The rule group arete.precompute runs once per hour, but promtool evaluates
+# every group at the interval of the test. Ten minutes are longer than the five
+# that Prometheus looks back for a sample, so the recorded median is as hard to
+# find here as in a real installation.
+rule_files:
+  - ../../bin/alerts.yaml
+
+evaluation_interval: 10m
+group_eval_order: [arete.health, arete.freshness, arete.precompute]
+
+tests:
+  - name: a slow full retrieval alerts, also after the manager's pod was replaced
+    interval: 10m
+    input_series:
+      # Ten days at 100 bytes per second, then 50. Another pod from day 11 on.
+      - series: arete_e4_throughput_bytes_per_sec{br="slow", format="restic", pod="a"}
+        values: 100x1439 50x143 stale
+      - series: arete_e4_throughput_bytes_per_sec{br="slow", format="restic", pod="b"}
+        values: _x1585 50x300
+      - series: arete_e4_throughput_bytes_per_sec{br="steady", format="restic", pod="a"}
+        values: 100x1583 stale
+      - series: arete_e4_throughput_bytes_per_sec{br="steady", format="restic", pod="b"}
+        values: _x1585 90x300
+    promql_expr_test:
+      - eval_time: 239h
+        expr: count by (br) (ALERTS{alertname="AreteE4ThroughputRegressed", alertstate="firing"})
+        exp_samples: []
+      - eval_time: 250h
+        expr: count by (br) (ALERTS{alertname="AreteE4ThroughputRegressed", alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="slow"}', value: 1}
+      - eval_time: 300h
+        expr: count by (br) (ALERTS{alertname="AreteE4ThroughputRegressed", alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="slow"}', value: 1}

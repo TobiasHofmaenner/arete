@@ -68,8 +68,8 @@ of the GitHub release.
   `BackupRepositoryConditional` keeps a copy in a field of the same name.
 - Alert `AreteNotRunning` (critical): the metrics of arete's controllers have been
   missing, or have kept disappearing, for 20 minutes. The other alerts fall
-  silent when arete stops, and those that were firing resolve. It also fires when
-  Prometheus does not scrape arete, or drops the metric
+  silent 15 minutes after arete stops, and those that were firing resolve. It
+  also fires when Prometheus does not scrape arete, or drops the metric
   `controller_runtime_max_concurrent_reconciles` and all of `arete_*`.
 - ClusterRoles `backuprepositoryconditional-admin-role`, `-editor-role` and
   `-viewer-role`, to be bound to people who work with this kind. arete does not
@@ -135,6 +135,19 @@ of the GitHub release.
 - The alert `AreteValidationStopped` fires when the last good result of any level
   has expired, and is critical. It only watched E2 for a success within 24 hours,
   and was silent when there had been none since the last restart.
+- `prometheus.rules.enable: true` installs the alerts without
+  `prometheus.enable`, as the comment in `values.yaml` always said. An installation
+  with `prometheus.enable: false` had no alerts and now gets them, which needs
+  the CRD `PrometheusRule` in the cluster.
+- The alerts about repositories bridge up to 15 minutes without metrics. Every
+  restart of the manager used to start their waiting time again, so with a restart
+  every hour some of them never fired. The alerts of a deleted `BackupRepository`
+  last for 15 minutes. The labels `pod`, `instance` and `node` are gone from these
+  alerts; adjust silences and routes that use them.
+- `AreteMetadataValidationFailing` and `AreteSampledRetrievalFailing` fire after an
+  hour instead of 30 minutes, so that a repeat can correct a short fault first.
+  `AreteFullRetrievalFailing` fires at once instead of after 30 minutes and says
+  how to repeat the run.
 - `False` on `MetadataValid`, `SampledIntegrityValid` and
   `FullRetrievalCompleted` always means that the validator ran to its end and
   failed. wal-g and restic use the same exit code for a damaged repository and
@@ -242,6 +255,10 @@ of the GitHub release.
   the whole database to the volume.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
+- The alert `AreteE4ThroughputRegressed` could not fire with the default settings
+  of Prometheus: it reads a median that is recorded once per hour, and Prometheus
+  looks back only five minutes. The median also started again with every new pod
+  of the manager.
 - The API server refused the `BackupRepository` example in the README, because
   `7d` is not a duration, and both samples in `config/samples`.
 - The README announced a Grafana dashboard that does not exist, and referred to

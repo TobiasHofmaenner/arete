@@ -348,9 +348,11 @@ Every reconcile cycle publishes:
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with alerts covering arete itself, Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.enable` and `prometheus.rules.enable`)
+- `PrometheusRule` with alerts covering arete itself, Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`). It does not need the `ServiceMonitor`: with `prometheus.enable: false` you scrape arete in your own way
 
-All metrics come from the running manager. When it stops, every alert about a repository falls silent, and one that was firing resolves. `AreteNotRunning` covers this case: it fires when the metrics of arete's controllers have been missing, or have kept disappearing, for 20 minutes. That includes a manager that crashes again and again, and a Prometheus that does not scrape arete or is not allowed to. An installation without any `BackupRepository` does not raise it. With one Prometheus for several clusters it only fires when arete is gone in all of them.
+All metrics come from the running manager. The alerts about repositories bridge up to 15 minutes without them, so a restart does not start an alert again, however often it happens. In return, the alerts of a deleted `BackupRepository` last for 15 minutes. When the manager is gone for longer, they fall silent, and one that was firing resolves. `AreteNotRunning` covers this case: it fires when the metrics of arete's controllers have been missing, or have kept disappearing within minutes, for 20 minutes. That includes a manager that never runs for long, and a Prometheus that does not scrape arete or is not allowed to. An installation without any `BackupRepository` does not raise it. With one Prometheus for several clusters it only fires when arete is gone in all of them.
+
+A rejected E2 or E3 alerts after an hour, which leaves time for the first repeat to correct a short fault that only the validator met. A rejected E4 alerts at once, because it is repeated after a day at the earliest. The alert says how to repeat it by hand.
 
 ## Validation Jobs
 
@@ -367,7 +369,7 @@ E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owne
 | `CredentialsUnavailable` | The credentials Secret is missing or incomplete |
 | `S3Unreachable` | The probe could not reach the store, so a validator could not either |
 
-The alert `AreteValidationWaiting` fires when a run has waited for its turn for two hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` is reported by `AreteValidationWithoutResult`, `CredentialsUnavailable` and `S3Unreachable` by `AreteRepositoryUnreachable`.
+The alert `AreteValidationWaiting` fires when a run has waited for its turn for two and a half hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` is reported by `AreteValidationWithoutResult`, `CredentialsUnavailable` and `S3Unreachable` by `AreteRepositoryUnreachable`.
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 

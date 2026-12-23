@@ -70,10 +70,9 @@ metrics:
 prometheus:
   enable: false
   # rules: install the bundled PrometheusRule with arete-specific alerts.
-  # Independent of the ServiceMonitor — you can scrape via your own
-  # ServiceMonitor while still consuming the canned alerts. The alert
-  # AreteNotRunning fires when Prometheus does not get arete's metrics, also
-  # because nothing scrapes them.
+  # Independent of prometheus.enable: you can use the alerts and scrape arete
+  # with a ServiceMonitor of your own. The alert AreteNotRunning fires when
+  # Prometheus does not get arete's metrics, also because nothing scrapes them.
   rules:
     enable: false
     # additionalLabels lets the rules satisfy your Prometheus operator's
@@ -108,7 +107,7 @@ validationJobs:
   # 64. Repositories that are due wait for a free slot: a validation forced
   # through an annotation goes first, then the one that has waited longest.
   # What waits is exported as arete_validation_waiting_since_timestamp_seconds
-  # and raises the alert AreteValidationWaiting after two hours.
+  # and raises the alert AreteValidationWaiting after two and a half hours.
   maxConcurrent: 4
   # Requests and limits of the validator container.
   #

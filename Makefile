@@ -65,12 +65,14 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+# The rules are rendered without the ServiceMonitor: prometheus.rules.enable
+# alone has to install them.
 .PHONY: test-alerts
 test-alerts: promtool ## Unit-test the Helm chart's alerting rules (needs helm).
 	"$(HELM)" template arete dist/chart -s templates/prometheus/rules.yaml \
-		--set prometheus.enable=true --set prometheus.rules.enable=true \
+		--set prometheus.enable=false --set prometheus.rules.enable=true \
 		| sed -n '/^spec:$$/,$$ s/^  //p' > "$(LOCALBIN)/alerts.yaml"
-	"$(PROMTOOL)" test rules test/alerts/rules_test.yaml
+	"$(PROMTOOL)" test rules test/alerts/*_test.yaml
 
 KIND_CLUSTER ?= arete-test-e2e
 # Node image of the test cluster, for example kindest/node:v1.35.8. Empty means
