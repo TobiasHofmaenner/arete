@@ -519,6 +519,61 @@ func TestEmpty_FolderObjects(t *testing.T) {
 	})
 }
 
+// No first decision of any kind is made from a status that says nothing about
+// the repository in the current spec.
+func TestFirstDecision_NeedsACurrentStatus(t *testing.T) {
+	move := func(l *lifecycle) {
+		l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Prefix = "tenant/unused" })
+	}
+	touch := func(l *lifecycle) {
+		l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.MaxBackupLag.Duration += time.Hour })
+	}
+	reject := func(l *lifecycle) {
+		l.reconcile()
+		l.finish(labelLevelE2, 1, "Fatal: repository contains errors")
+		l.reconcile()
+	}
+	for name, tc := range map[string]struct {
+		status func(*lifecycle) // what the last probe found
+		change func(*lifecycle) // what happened since, nil: nothing
+		cause  string           // of the refusal, "" if there is none
+		then   string           // the decision after the next probe
+	}{
+		"healthy":                      {(*lifecycle).validate, nil, "", slotHealthy},
+		"healthy at another location":  {(*lifecycle).validate, move, "does not describe the location", whenEmpty},
+		"healthy before a change":      {(*lifecycle).validate, touch, "changed since its last probe", slotHealthy},
+		"rejected":                     {reject, nil, "", whenDegraded},
+		"rejected at another location": {reject, move, "does not describe the location", whenEmpty},
+		"rejected before a change":     {reject, touch, "changed since its last probe", whenDegraded},
+		"not probed yet":               {func(*lifecycle) {}, nil, "does not describe the location", whenDegraded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := startLifecycle(t, newRepository("first"))
+			tc.status(l)
+			if tc.change != nil {
+				tc.change(l)
+			}
+			c := l.declare("db", time.Minute, nil)
+			if tc.cause != "" {
+				c.wantRefusal(reasonUnproven, tc.cause)
+				l.reconcile()
+			}
+			c.wantDecision(tc.then)
+		})
+	}
+
+	// It is not a first decision when the manifest was applied before. An edit
+	// of the manifest does not wait for a probe.
+	t.Run("decided before", func(t *testing.T) {
+		l := startLifecycle(t, newRepository("first"))
+		l.validate()
+		touch(l)
+		l.declare("db", time.Minute, func(brc *aretev1alpha1.BackupRepositoryConditional) {
+			brc.Status.Decided = slotHealthy
+		}).wantDecision(slotHealthy)
+	})
+}
+
 // After a change of the location, the status keeps the time of the old last
 // backup until the new location was read. That is not a backup at the new one.
 func TestEmpty_ABackupElsewhereIsNotRemembered(t *testing.T) {

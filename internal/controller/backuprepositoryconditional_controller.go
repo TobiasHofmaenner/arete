@@ -126,13 +126,19 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		brc.Status.ObservedBackupLocation = br.Status.ObservedLocation
 	}
 
-	// 2. Derive state and pick variant. "Empty" counts only with a current
-	// proof, because it leads to an initialisation that cannot be undone.
+	// 2. Derive state and pick variant. The first decision needs a status that
+	// describes the repository in the current spec. "Empty" always needs more
+	// than that, because it leads to an initialisation that cannot be undone.
 	state := deriveBRState(&br)
-	if state == brStateEmpty {
-		if refused := emptyRefusedByStatus(&brc, &br, time.Now()); refused != nil {
-			return ctrl.Result{}, r.refuseEmpty(ctx, &brc, patch, refused)
-		}
+	var refused *refusal
+	switch {
+	case state == brStateEmpty:
+		refused = emptyRefusedByStatus(&brc, &br, time.Now())
+	case brc.Status.Decided == "":
+		refused = outdatedStatus(&br)
+	}
+	if refused != nil {
+		return ctrl.Result{}, r.refuse(ctx, &brc, patch, refused)
 	}
 	brc.Status.ObservedRepositoryState = string(state)
 
@@ -255,9 +261,8 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	//    child may have been deleted since an earlier one.
 	note := ""
 	if state == brStateEmpty {
-		var refused *emptyRefusal
 		if note, refused = r.confirmEmpty(ctx, &brc, &br); refused != nil {
-			return ctrl.Result{}, r.refuseEmpty(ctx, &brc, patch, refused)
+			return ctrl.Result{}, r.refuse(ctx, &brc, patch, refused)
 		}
 	}
 

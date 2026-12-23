@@ -275,7 +275,12 @@ State derivation:
 - **`healthy`**: BR's `Healthy` rollup condition is True
 - **`degraded`**: anything else (broken, in-flight, never-validated)
 
-If a repository was proven good but that result expired, could not be renewed, or belongs to another location, if the result of a full retrieval was lost, or if `BackupComplete` is Unknown after `MetadataValid` was proven, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until there is an answer. A decision made earlier stays as it is.
+arete makes no first decision, and `Decided` is False with reason `RepositoryUnproven`, as long as
+
+- the status of the `BackupRepository` does not describe the location and the generation of its current spec, for example because it was not probed yet. If this does not end with a probe, the CRDs in the cluster are older than arete,
+- the repository was proven good but that result expired, could not be renewed, or belongs to another location, the result of a full retrieval was lost, or `BackupComplete` is Unknown after `MetadataValid` was proven.
+
+A decision made earlier stays as it is.
 
 Stickiness comes for free from the *target system's* immutability rules — e.g., cnpg's `bootstrap.*` field is immutable after Cluster creation, so a state flip after first materialization can't silently flip the bootstrap mode. Surfaced as `ChildApplied=False reason=ImmutableFieldRejected`.
 

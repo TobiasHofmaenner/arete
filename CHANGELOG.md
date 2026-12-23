@@ -155,7 +155,10 @@ of the GitHub release.
 - A `BackupRepositoryConditional` that has not decided yet waits while a result
   that was good has expired or cannot be renewed, with the reason
   `RepositoryUnproven`. It chose `whenDegraded` before. It also waits while the
-  newest wal-g base backup has not been checked for completeness.
+  newest wal-g base backup has not been checked for completeness, and until the
+  status of the `BackupRepository` describes the location and the generation of
+  its current spec. A repository that was not probed yet counted as degraded, and
+  one whose location had changed was judged by the old location.
 - A `BackupRepositoryConditional` applies `whenEmpty` only if the repository was
   found empty after the object was created. If the last probe was before that,
   it waits for the next one, which takes up to one `probeInterval`.

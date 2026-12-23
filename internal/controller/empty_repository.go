@@ -52,18 +52,18 @@ const emptyEvidenceProbes = 3
 // storeLookTimeout bounds the requests of confirmEmpty to the store together.
 const storeLookTimeout = 30 * time.Second
 
-// emptyRefusal says why whenEmpty is not applied although the status of the
-// BackupRepository shows no backup and no objects. The reason is one of
+// refusal says why nothing is applied for the state that the status of the
+// BackupRepository shows. The reason is one of
 // BRConditionalReasonRepositoryUnproven and BRConditionalReasonRepositoryNotNew.
-type emptyRefusal struct{ reason, message string }
+type refusal struct{ reason, message string }
 
-func unproven(format string, args ...any) *emptyRefusal {
-	return &emptyRefusal{aretev1alpha1.BRConditionalReasonRepositoryUnproven,
+func unproven(format string, args ...any) *refusal {
+	return &refusal{aretev1alpha1.BRConditionalReasonRepositoryUnproven,
 		"no current proof that the repository is empty: " + fmt.Sprintf(format, args...)}
 }
 
-func notNew(format string, args ...any) *emptyRefusal {
-	return &emptyRefusal{aretev1alpha1.BRConditionalReasonRepositoryNotNew,
+func notNew(format string, args ...any) *refusal {
+	return &refusal{aretev1alpha1.BRConditionalReasonRepositoryNotNew,
 		"the repository is empty but not new: " + fmt.Sprintf(format, args...) +
 			". Restore its content, or point the BackupRepository at an unused prefix to start from scratch"}
 }
@@ -81,21 +81,32 @@ func backupSeen(br *aretev1alpha1.BackupRepository) bool {
 		(current.Status != metav1.ConditionUnknown || current.Reason == aretev1alpha1.ReasonBackupTimeInFuture)
 }
 
+// outdatedStatus returns a refusal if the status of the BackupRepository
+// describes another location or an older spec, or if there is none yet.
+func outdatedStatus(br *aretev1alpha1.BackupRepository) *refusal {
+	var why string
+	switch {
+	case br.Status.ObservedLocation != repositoryLocation(br.Spec):
+		why = "the status of BackupRepository %q does not describe the location in its spec yet"
+	case br.Status.ObservedGeneration != br.Generation:
+		why = "the spec of BackupRepository %q changed since its last probe"
+	default:
+		return nil
+	}
+	return &refusal{aretev1alpha1.BRConditionalReasonRepositoryUnproven,
+		"waiting for the next probe: " + fmt.Sprintf(why, br.Name)}
+}
+
 // emptyRefusedByStatus returns why a status that shows no backup and no
 // objects is no reason to apply whenEmpty, or nil if it is one.
 func emptyRefusedByStatus(
 	brc *aretev1alpha1.BackupRepositoryConditional, br *aretev1alpha1.BackupRepository, now time.Time,
-) *emptyRefusal {
-	location := repositoryLocation(br.Spec)
+) *refusal {
+	if refused := outdatedStatus(br); refused != nil {
+		return refused
+	}
 	st := &br.Status
-	seen := brc.Status.ObservedBackupLocation
-
-	switch {
-	case st.ObservedLocation != location:
-		return unproven("the status of BackupRepository %q does not describe the location in its spec yet", br.Name)
-	case st.ObservedGeneration != br.Generation:
-		return unproven("the spec of BackupRepository %q changed since its last probe", br.Name)
-	case !apimeta.IsStatusConditionTrue(st.Conditions, aretev1alpha1.ConditionReachable):
+	if !apimeta.IsStatusConditionTrue(st.Conditions, aretev1alpha1.ConditionReachable) {
 		return unproven("the last probe of BackupRepository %q did not reach the store", br.Name)
 	}
 
@@ -115,8 +126,8 @@ func emptyRefusedByStatus(
 			br.Name, stamp(taken.Time), stamp(now))
 	}
 
-	switch {
-	case seen == location:
+	switch seen := brc.Status.ObservedBackupLocation; {
+	case seen == st.ObservedLocation:
 		return notNew("it held a finished backup when this object looked at it earlier")
 	case seen == "" && brc.Status.Decided == slotHealthy:
 		// Decided by a version that did not record the location.
@@ -136,7 +147,7 @@ func emptyRefusedByStatus(
 // let arete look for deleted objects.
 func (r *BackupRepositoryConditionalReconciler) confirmEmpty(
 	ctx context.Context, brc *aretev1alpha1.BackupRepositoryConditional, br *aretev1alpha1.BackupRepository,
-) (note string, refused *emptyRefusal) {
+) (note string, refused *refusal) {
 	note, refused = r.askStore(ctx, br)
 	if refused != nil {
 		return "", refused
@@ -175,7 +186,7 @@ func (r *BackupRepositoryConditionalReconciler) confirmEmpty(
 // are still in the bucket: initialising adds objects and removes none.
 func (r *BackupRepositoryConditionalReconciler) askStore(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
-) (note string, refused *emptyRefusal) {
+) (note string, refused *refusal) {
 	ctx, cancel := context.WithTimeout(ctx, storeLookTimeout)
 	defer cancel()
 
@@ -246,10 +257,10 @@ func describeS3Error(err error) string {
 	return shorten(redact(reason+": "+message, nil), foreignMessageLimit)
 }
 
-// refuseEmpty records that whenEmpty is not applied, and why. The object
-// applied earlier, if any, is left alone.
-func (r *BackupRepositoryConditionalReconciler) refuseEmpty(
-	ctx context.Context, brc *aretev1alpha1.BackupRepositoryConditional, patch client.Patch, refused *emptyRefusal,
+// refuse records that nothing is applied, and why. The object applied earlier,
+// if any, is left alone.
+func (r *BackupRepositoryConditionalReconciler) refuse(
+	ctx context.Context, brc *aretev1alpha1.BackupRepositoryConditional, patch client.Patch, refused *refusal,
 ) error {
 	brc.Status.ObservedRepositoryState = string(brStateDegraded)
 	status, reason, message := metav1.ConditionFalse, refused.reason, refused.message
