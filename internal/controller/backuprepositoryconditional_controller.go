@@ -140,8 +140,8 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	//
 	// `degraded` here is a rollup that fires whenever Healthy != True —
 	// including the case where Healthy is Unknown because the BR's
-	// credentials Secret briefly disappeared (e.g. a DR drill that
-	// destroys the tenant namespace and then recreates it). In that
+	// credentials Secret briefly disappeared (e.g. because its
+	// namespace is deleted and then recreated). In that
 	// scenario flipping the BRC's decision to whenDegraded would tear
 	// down the very recovery path we need to bring the namespace back
 	// up. Hold the line on the prior decision until the BR reports a

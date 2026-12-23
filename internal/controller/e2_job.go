@@ -229,9 +229,8 @@ func restrictedContainerSecurityContext() *corev1.SecurityContext {
 
 // jobActiveDeadline caps a single Job at 30 minutes. Budget split:
 // up to 15m queued behind a restic repo lock held by another source
-// (typically a VolSync mover during its backup window — confirmed
-// against athenesa/test nextcloud repos), plus up to 15m for the
-// actual validator work (wal-g backup-list is sub-second; restic
+// (typically a VolSync mover during its backup window), plus up to 15m
+// for the actual validator work (wal-g backup-list is sub-second; restic
 // `check --read-data-subset` on a few GB takes 5–10m). A Job that
 // burns the full 30m wall-clock is the genuine 'lock never clears'
 // case and gets killed loudly — preserves the strict contract.

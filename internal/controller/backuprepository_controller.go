@@ -52,8 +52,8 @@ import (
 
 // ErrCredentialsSecretNotFound is the sentinel returned by
 // resolveCredentials when the referenced Secret does not exist. The
-// Reconcile loop treats this case specially: a brief gap (e.g. during a
-// DR drill where the tenant namespace is being recreated) is tolerated
+// Reconcile loop treats this case specially: a brief gap (e.g. while the
+// Secret's namespace is being recreated) is tolerated
 // for credentialsTransientTolerance before any condition flips.
 var ErrCredentialsSecretNotFound = errors.New("credentials secret not found")
 
@@ -64,12 +64,11 @@ var ErrCredentialsSecretNotFound = errors.New("credentials secret not found")
 var errCredentialsSecretUnreadable = errors.New("credentials secret could not be read")
 
 // credentialsTransientTolerance bounds how long we wait for a missing
-// Secret to reappear before declaring the BR un-Reachable. Exists so a
-// DR drill that briefly destroys the tenant namespace doesn't take down
-// the BR (and via the BRC, all dependent resources). 60s is roughly an
-// order of magnitude longer than the typical Flux re-create window
-// (5-15s) but well below the fastest valid recovery interval. Status
-// conditions are NOT touched within this window — the BR shows last
+// Secret to reappear before declaring the BR un-Reachable. Exists so that
+// recreating the Secret's namespace doesn't take down the BR (and via the
+// BRC, all dependent resources). A deployment tool recreates a Secret
+// within seconds, and 60s is no longer than the shortest probeInterval.
+// Status conditions are NOT touched within this window: the BR shows last
 // known-good values.
 const credentialsTransientTolerance = 60 * time.Second
 
@@ -80,8 +79,9 @@ const credentialsTransientRequeue = 30 * time.Second
 
 // ValidatorImages holds the per-format validator container image
 // references the controller passes to Jobs it spawns for E2-E4. Pinned per
-// arete release via the Helm chart (see ADR-023's always-latest-pinned
-// strategy + forward-compat-canary insight).
+// arete release via the Helm chart, to a current version: a repository that a
+// newer tool can no longer read is then noticed here, before the producer is
+// upgraded.
 type ValidatorImages struct {
 	Walg   string
 	Restic string
@@ -220,8 +220,8 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		r.queue.leave(req.Name)
 
 		// Special-case "Secret transiently missing" so a brief gap (a
-		// few seconds during a DR drill where the tenant namespace is
-		// being torn down + recreated) doesn't flip the BR's status to
+		// few seconds while the Secret's namespace is being torn down
+		// and recreated) doesn't flip the BR's status to
 		// degraded — which would in turn make every dependent BRC flip
 		// its decision and tear apart the recovery path itself. The same
 		// goes for an API server that does not answer the read for a
@@ -921,9 +921,9 @@ func (r *BackupRepositoryReconciler) processE4(
 	// Ingest any completed Job result unconditionally — even if neither
 	// schedule nor force is active right now, a Job that completed under
 	// a previous force annotation (now cleared) still needs its result
-	// recorded. Without this, a completed E4 from a force trigger that
-	// got its annotation pruned by Flux SSA between spawn and ingest
-	// would never make it into status.lastFullRetrieval.
+	// recorded. Without this, a completed E4 from a force trigger whose
+	// annotation was removed between spawn and ingest would never make
+	// it into status.lastFullRetrieval.
 	r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
 		cond, stats := r.ingestE4Result(ctx, br, job)
 		out.stats = stats
@@ -1693,9 +1693,9 @@ const reconcileTimeout = storeTimeout + defaultReconcileTimeout
 // priority queue, ranks the objects listed at start-up below every later
 // event and keeps that rank on each periodic requeue. Probing every
 // repository on schedule is the purpose of this controller. With the priority
-// queue and one worker, a few repositories with busy validation Jobs kept the
-// worker occupied after a restart while the others were never probed again,
-// their status frozen at its last value (seen: 21 of 27 repositories).
+// queue and one worker, a few repositories with busy validation Jobs can keep
+// the worker occupied after a restart while the others are never probed
+// again, their status frozen at its last value.
 func repositoryControllerOptions() controller.Options {
 	return controller.Options{
 		MaxConcurrentReconciles: maxConcurrentRepositories,

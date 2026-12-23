@@ -208,10 +208,9 @@ func main() {
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "93fbb8c5.arete.io",
 		// The defaults (15s lease, 10s renew deadline) make the manager exit
-		// whenever the API server answers slowly for ten seconds. On a busy
-		// control plane that happened regularly (55 restarts in ten weeks on
-		// the first cluster running arete). Nothing here needs sub-minute
-		// failover, so trade failover speed for tolerance.
+		// whenever the API server answers slowly for ten seconds, which happens
+		// on a busy control plane. Nothing here needs sub-minute failover, so
+		// trade failover speed for tolerance.
 		LeaseDuration: &leaseDuration,
 		RenewDeadline: &renewDeadline,
 		RetryPeriod:   &retryPeriod,

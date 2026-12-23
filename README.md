@@ -26,7 +26,7 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 | **E1** | Existence: bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`. Separately, an inventory of the repository (object count + total bytes + oldest/newest) | Probe: trivial (a few small LISTs). Inventory: one LIST request per 1000 objects, see [Full listings](#full-listings) | Always on (`probeInterval`; inventory: `metadataValidationInterval`) |
 | **E2** | Metadata validation: the format's own validator accepts the repository (`wal-g backup-list`, `restic check`). For wal-g also completeness: every file of the newest base backup exists, and the WAL behind it has no gap ([details](#what-the-wal-g-checks-prove)) | Low (small reads) | Always on (`metadataValidationInterval`) |
 | **E3** | Sampled retrieval — random subset of objects fully downloaded, decrypted, and verified. **Bounded by fixed object count, not percent**, so cost stays scale-invariant | Bandwidth: bounded by `sampledRetrievalObjects` | Opt-in (`sampledRetrievalInterval`) |
-| **E4** | Full retrieval: full restore-grade read written to a volume of a customer-specified StorageClass, throughput measured. Doubles as RTO performance baseline | Bandwidth: the whole repository (restic), or the newest base backup without WAL (wal-g) | Opt-in (`fullRetrievalInterval`) |
+| **E4** | Full retrieval: full restore-grade read written to a volume of a StorageClass you choose, throughput measured. Doubles as RTO performance baseline | Bandwidth: the whole repository (restic), or the newest base backup without WAL (wal-g) | Opt-in (`fullRetrievalInterval`) |
 
 Beyond per-level validation, arete:
 
@@ -185,16 +185,16 @@ spec:
     endpoint: https://s3.example.com
     region: us-east-1
     bucket: backups
-    prefix: customer/postgres/16
+    prefix: my-app/postgres/16
     credentialsSecret:
       name: my-s3-creds
-      namespace: customer
+      namespace: my-app
       keyMapping:                       # remap canonical names → actual Secret keys
         AWS_ACCESS_KEY_ID: ACCESS_KEY_ID
         AWS_SECRET_ACCESS_KEY: ACCESS_SECRET_KEY
     additionalSecrets:                  # extra credential sources (e.g. encryption keys)
       - name: my-walg-encryption
-        namespace: customer
+        namespace: my-app
         keyMapping:
           WALG_LIBSODIUM_KEY: libsodiumKey
     extraEnv:                           # non-secret format config (passed to validator)
@@ -235,32 +235,35 @@ Materializes one of several variant manifests based on the live state of a refer
 apiVersion: arete.arete.io/v1alpha1
 kind: BackupRepositoryConditional
 metadata:
-  name: nextcloud-cnpg-bootstrap
-  namespace: customer
+  name: my-postgres-bootstrap
+  namespace: my-app
 spec:
   repositoryRef:
-    name: customer-nextcloud-postgres
+    name: my-postgres-backups
   whenHealthy:
     manifestRef:
       configMap:
-        name: nextcloud-cnpg-cluster-recovery
+        name: my-postgres-recovery
         key: cluster.yaml
   whenEmpty:
     manifestRef:
       configMap:
-        name: nextcloud-cnpg-cluster-init
+        name: my-postgres-init
         key: cluster.yaml
   # whenDegraded omitted → refuse to materialize anything in uncertain states
+```
+
+The status then says what was decided and applied, next to the conditions `BackupRepositoryFound`, `ManifestSourceFound`, `ManifestParsed`, `ChildApplied` and `Decided`:
+
+```yaml
 status:
   observedRepositoryState: healthy        # healthy | empty | degraded
   decided: whenHealthy                    # which slot was applied
   appliedRef:
     apiVersion: postgresql.cnpg.io/v1
     kind: Cluster
-    name: nextcloud-cnpg-main
-    namespace: customer
-  conditions: [BackupRepositoryFound, ManifestSourceFound, ManifestParsed,
-               ChildApplied, Decided]
+    name: my-postgres
+    namespace: my-app
 ```
 
 State derivation:
@@ -303,12 +306,12 @@ Variants are typically authored as standalone YAML files (with full IDE / CRD sc
 ```yaml
 # kustomization.yaml
 configMapGenerator:
-  - name: nextcloud-cnpg-cluster-recovery
+  - name: my-postgres-recovery
     files:
-      - cluster.yaml=cnpg-cluster-recovery.yaml
-  - name: nextcloud-cnpg-cluster-init
+      - cluster.yaml=cluster-recovery.yaml
+  - name: my-postgres-init
     files:
-      - cluster.yaml=cnpg-cluster-init.yaml
+      - cluster.yaml=cluster-init.yaml
 generatorOptions:
   disableNameSuffixHash: true            # stable name for the BRC reference
 ```
@@ -395,7 +398,7 @@ Annotate a `BackupRepository` to trigger a one-shot E4 (full retrieval) Job, byp
 kubectl annotate br my-repo arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 ```
 
-The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` becomes Unknown with reason `ValidationSetupFailed` and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set; per the "E4 is on-demand only" design, per-tenant defaults should leave the interval unset and rely on this annotation for ad-hoc runs.
+The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` becomes Unknown with reason `ValidationSetupFailed` and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set. A full retrieval downloads the whole backup, so leave the interval unset in defaults that apply to many repositories, and use this annotation for single runs.
 
 Once the Job exists and `status.fullRetrievalStartedAt` is written, arete removes the annotation. Annotate again to trigger a fresh run. An annotation that stays, for example because a scheduled E4 was already running, is honored by the next result: its value is then in `status.lastForcedE4At` and starts nothing.
 
@@ -403,7 +406,7 @@ Kubernetes deletes a finished Job after ten minutes. If arete did not read the r
 
 ### Transient credentials tolerance
 
-If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (typically during a tenant-namespace rebuild from a DR drill) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires, and `BackupComplete` keeps its last result: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
+If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (for example while its namespace is deleted and recreated) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires, and `BackupComplete` keeps its last result: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
 
 The `BackupRepositoryConditional` controller cooperates with this: when a BR's `Healthy` rollup is `Unknown` (vs definitively `False`) and the BRC has a prior successful decision, the BRC preserves that decision rather than flipping to `whenDegraded` — preventing the recovery path from being torn down by the very disturbance it's recovering from.
 

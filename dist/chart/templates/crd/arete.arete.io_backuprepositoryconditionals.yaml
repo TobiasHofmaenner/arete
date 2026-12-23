@@ -49,9 +49,9 @@ spec:
       openAPIV3Schema:
         description: |-
           BackupRepositoryConditional materializes one of three variant
-          manifests based on the live state of a referenced BackupRepository.
-          See ADR-023 for the bootstrap-mode-style use case (cnpg recovery vs
-          initdb).
+          manifests based on the live state of a referenced BackupRepository, for
+          example a cnpg Cluster that restores from the backup if there is one and
+          starts empty if there is none.
         properties:
           apiVersion:
             description: |-

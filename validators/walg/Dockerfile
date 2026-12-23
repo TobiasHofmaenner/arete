@@ -50,6 +50,6 @@ LABEL org.opencontainers.image.source="https://github.com/TobiasHofmaenner/arete
 LABEL org.opencontainers.image.title="arete-validator-walg"
 LABEL org.opencontainers.image.description="wal-g binary bundled for use by the arete operator's E2-E4 validators"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
-LABEL net.thfops.arete.walg-version="${WALG_VERSION}"
+LABEL io.arete.walg-version="${WALG_VERSION}"
 
 ENTRYPOINT ["/usr/local/bin/wal-g"]

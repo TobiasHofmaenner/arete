@@ -83,8 +83,8 @@ type S3Source struct {
 
 	// additionalSecrets supplies extra credential env vars sourced from
 	// further Secrets — useful when format-specific encryption keys live
-	// separately from the AWS auth Secret (e.g. cnpg-plugin-wal-g splits
-	// nextcloud-s3 from nextcloud-walg-encryption). Each entry follows
+	// separately from the AWS auth Secret (e.g. cnpg-plugin-wal-g keeps the
+	// encryption key in a Secret of its own). Each entry follows
 	// the same SecretReference shape with optional keyMapping. Canonical
 	// names already supplied by credentialsSecret take precedence.
 	// +optional
@@ -123,8 +123,8 @@ type S3Source struct {
 // SecretReference is a namespaced reference to a Secret, with optional
 // key remapping for Secrets whose key names don't match arete's canonical
 // AWS_* / RESTIC_PASSWORD / WALG_LIBSODIUM_KEY conventions. Lets a tenant
-// point arete at the producer's existing Secret (e.g. cnpg-plugin-wal-g's
-// nextcloud-s3 with ACCESS_KEY_ID / ACCESS_SECRET_KEY) without copying.
+// point arete at the producer's existing Secret (e.g. one with the keys
+// ACCESS_KEY_ID / ACCESS_SECRET_KEY) without copying.
 type SecretReference struct {
 	// +kubebuilder:validation:MinLength=1
 	// +required
@@ -138,7 +138,7 @@ type SecretReference struct {
 	// the canonical name arete (and the validator binary) expects;
 	// the MAP VALUE is the actual key in the Secret.
 	//
-	// Example — nextcloud-s3 has ACCESS_KEY_ID/ACCESS_SECRET_KEY:
+	// Example: the Secret has the keys ACCESS_KEY_ID and ACCESS_SECRET_KEY:
 	//   keyMapping:
 	//     AWS_ACCESS_KEY_ID: ACCESS_KEY_ID
 	//     AWS_SECRET_ACCESS_KEY: ACCESS_SECRET_KEY
@@ -156,10 +156,12 @@ type SecretReference struct {
 // BackupRepositorySpec defines the desired state of BackupRepository.
 //
 // All baseline fields (probe + metadata validation intervals, format,
-// credentials, max backup lag) are required by design — arete enforces a
-// strict contract (see ADR-023). E3 (sampled retrieval) and E4 (full
-// retrieval) are opt-in by interval presence: setting the interval enables
-// the level. There are no opt-out / pause / suspend / skip fields.
+// credentials, max backup lag) are required by design. arete enforces a
+// strict contract: a repository it guards is either proven good or reported
+// as not proven, and no setting makes it look guarded when it is not. E3
+// (sampled retrieval) and E4 (full retrieval) are opt-in by interval
+// presence: setting the interval enables the level. There are no opt-out /
+// pause / suspend / skip fields.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.sampledRetrievalInterval) || has(self.sampledRetrievalObjects)",message="sampledRetrievalObjects is required when sampledRetrievalInterval is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.fullRetrievalInterval) || (has(self.fullRetrievalStorageClass) && has(self.fullRetrievalPVCSize))",message="fullRetrievalStorageClass and fullRetrievalPVCSize are required when fullRetrievalInterval is set"
@@ -190,7 +192,8 @@ type BackupRepositorySpec struct {
 	MetadataValidationInterval metav1.Duration `json:"metadataValidationInterval"`
 
 	// sampledRetrievalInterval is how often the E3 (sampled retrieval) Job
-	// runs. Optional — setting it enables E3. Bounded to [6h, 7d] when set.
+	// runs. Optional: setting it enables E3. Bounded to [6h, 168h] when set.
+	// There is no unit for days: 7 days are 168h.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('6h') && duration(self) <= duration('168h')",message="sampledRetrievalInterval must be between 6h and 7d when set"
 	SampledRetrievalInterval *metav1.Duration `json:"sampledRetrievalInterval,omitempty"`
@@ -206,11 +209,13 @@ type BackupRepositorySpec struct {
 
 	// fullRetrievalInterval is how often the E4 (full retrieval) performance-
 	// test Job runs on a schedule. Optional — setting it enables recurring
-	// E4 cycles. Bounded to [1d, 30d] when set. A run without a good result is
-	// repeated after a day, then with a growing pause. Per the 'E4 is on-demand
-	// only' design rule (memory: feedback_arete_e4_on_demand), this should
-	// stay unset for per-tenant defaults; trigger ad-hoc runs via the
-	// arete.io/force-e4 annotation instead.
+	// E4 cycles. Bounded to [24h, 720h] when set. There is no unit for days:
+	// 7 days are 168h. A run without a good result is repeated after a day,
+	// then with a growing pause.
+	//
+	// Every run downloads the whole backup, which can be terabytes. Leave this
+	// unset in defaults that apply to many repositories, and start single runs
+	// with the arete.io/force-e4 annotation instead.
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 1d and 30d when set"
 	FullRetrievalInterval *metav1.Duration `json:"fullRetrievalInterval,omitempty"`
@@ -220,9 +225,8 @@ type BackupRepositorySpec struct {
 	// with the Job's pod, ten minutes after the run at the latest. The class
 	// must provision volumes dynamically and should have the reclaim policy
 	// Delete: with Retain every run leaves a released volume, including
-	// restored data after a run that was stopped. Should match the
-	// customer's actual restore storage class so the throughput metric is an
-	// honest dress rehearsal.
+	// restored data after a run that was stopped. Use the class a real
+	// restore would write to, so that the measured throughput applies to it.
 	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
 	// E4 is requested but this is unset.
@@ -249,7 +253,8 @@ type BackupRepositorySpec struct {
 	FullRetrievalPVCSize *resource.Quantity `json:"fullRetrievalPVCSize,omitempty"`
 
 	// maxBackupLag is the maximum age of the most recent successful backup
-	// before BackupCurrent flips to False. Bounded to [1h, 7d].
+	// before BackupCurrent flips to False. Bounded to [1h, 168h]. There is no
+	// unit for days: 7 days are 168h.
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('168h')",message="maxBackupLag must be between 1h and 7d"
 	// +required
 	MaxBackupLag metav1.Duration `json:"maxBackupLag"`
@@ -343,7 +348,7 @@ type WALSegmentStatus struct {
 // GrowthStatus tracks repository growth over a sliding window. Populated
 // once arete has enough history to compute a delta (Pass 3-growth).
 type GrowthStatus struct {
-	// window is the time span this delta covers (e.g. 7d).
+	// window is the time span this delta covers (e.g. 168h).
 	Window metav1.Duration `json:"window"`
 
 	// bytes is the increase in observedInventory.totalBytes over the window.
@@ -367,9 +372,9 @@ type FullRetrievalStatus struct {
 	// bytesTransferred is the cumulative bytes read across all objects.
 	BytesTransferred int64 `json:"bytesTransferred"`
 
-	// throughputBytesPerSec is bytesTransferred / durationSeconds —
-	// includes Ceph RBD write overhead because the PVC writes are real.
-	// Plug this into RTO calculations.
+	// throughputBytesPerSec is bytesTransferred / durationSeconds. For wal-g
+	// it includes writing the restored files to the volume, as a real restore
+	// does. Use it to estimate how long a restore takes.
 	ThroughputBytesPerSec int64 `json:"throughputBytesPerSec"`
 
 	// objectsRetrieved is the number of S3 objects successfully fetched.
@@ -658,8 +663,8 @@ type BackupRepositoryStatus struct {
 	// this field on each reconcile: when annotation > status, the
 	// E2/E3 cooldown is bypassed for this cycle and the field is
 	// updated. Lets operators trigger an immediate re-run after a
-	// repository transition (fresh prefix, just-landed first backup,
-	// post-drill) without waiting for the next natural interval.
+	// repository transition (fresh prefix, just-landed first backup)
+	// without waiting for the next natural interval.
 	// +optional
 	LastForceRevalidatedAt *metav1.Time `json:"lastForceRevalidatedAt,omitempty"`
 
@@ -668,8 +673,7 @@ type BackupRepositoryStatus struct {
 	// pattern as lastForceRevalidatedAt: annotation > status fires
 	// E4 once, the value is written back so the same annotation
 	// doesn't re-loop. Enables on-demand E4 runs without setting
-	// fullRetrievalInterval (which would create a recurring schedule
-	// — explicitly avoided per the 'E4 is on-demand only' design).
+	// fullRetrievalInterval, which would create a recurring schedule.
 	// +optional
 	LastForcedE4At *metav1.Time `json:"lastForcedE4At,omitempty"`
 }
@@ -730,8 +734,9 @@ const AnnotationForceE4 = "arete.io/force-e4"
 
 // BackupRepository declares an S3-backed backup location to be continuously
 // validated by the arete operator at four depth levels (E1 existence →
-// E2 metadata → E3 sampled retrieval → E4 full retrieval). See ADR-022
-// for the layer model and ADR-023 for arete's design.
+// E2 metadata → E3 sampled retrieval → E4 full retrieval). Each level proves
+// more than the one before and costs more, so each has its own interval and
+// its own condition.
 type BackupRepository struct {
 	metav1.TypeMeta `json:",inline"`
 

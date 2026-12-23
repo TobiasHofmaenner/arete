@@ -26,11 +26,14 @@ import (
 // variants (whenHealthy, whenEmpty, whenDegraded) is chosen and the
 // referenced manifest is server-side-applied with this CR as the owner.
 //
-// See ADR-023 for the design rationale; in short: bootstrap-mode-style
-// decisions ("recovery vs initdb") need to be derived from observed
-// repository state at deploy time, with stickiness against transient
-// state flapping enforced by the target system's own immutability rules
-// (e.g., cnpg's bootstrap.* fields are immutable after Cluster creation).
+// Whether a database has to be restored or initialised depends on what the
+// repository holds when it is deployed, not on what was true when the
+// manifest was written. Deriving the choice from the observed state means
+// that nobody has to edit a manifest in an emergency, and that a repository
+// with backups is not initialised over by mistake. The target system's own
+// immutability rules keep the first choice in place when the state changes
+// later (e.g., cnpg's bootstrap.* fields are immutable after Cluster
+// creation).
 type BackupRepositoryConditionalSpec struct {
 	// repositoryRef points to the cluster-scoped BackupRepository whose
 	// state drives the variant selection.
@@ -228,9 +231,9 @@ const (
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // BackupRepositoryConditional materializes one of three variant
-// manifests based on the live state of a referenced BackupRepository.
-// See ADR-023 for the bootstrap-mode-style use case (cnpg recovery vs
-// initdb).
+// manifests based on the live state of a referenced BackupRepository, for
+// example a cnpg Cluster that restores from the backup if there is one and
+// starts empty if there is none.
 type BackupRepositoryConditional struct {
 	metav1.TypeMeta `json:",inline"`
 

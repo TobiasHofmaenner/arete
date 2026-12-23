@@ -158,6 +158,8 @@ of the GitHub release.
   30 seconds in all. Every reconcile has a time limit.
 - `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture` when the store
   dates the newest backup more than five minutes ahead. It was `True`.
+- The label of the wal-g validator image that holds the version of wal-g is
+  `io.arete.walg-version`.
 
 ### Fixed
 

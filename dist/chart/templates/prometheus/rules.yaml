@@ -49,8 +49,8 @@ spec:
     # its deadline, its last result expired, or the location changed and was
     # not validated yet. The reason of the condition says which. Two hours
     # leave room for the first runs of a new repository, which wait for each
-    # other and for those of other repositories. Aggregated without the pod label, so a restart of the
-    # controller does not start the two hours again.
+    # other and for those of other repositories. Aggregated without the pod
+    # label, so a restart of the controller does not start the two hours again.
     - alert: AreteValidationWithoutResult
       expr: |
         max by (br, format, condition) (
@@ -254,9 +254,8 @@ spec:
     #
     # The 30d quantile is precomputed in the arete.precompute group
     # (interval 1h) so this alert reads from a recording rule rather
-    # than scanning 30 days of TSDB on every minute. Without that
-    # split, the [30d] window query reads ~all of Prometheus storage
-    # every minute and can sustain 100+ MiB/s of disk I/O alone.
+    # than scanning 30 days of samples every minute, which would be a
+    # constant load on the storage of Prometheus.
     - alert: AreteE4ThroughputRegressed
       expr: |
         (

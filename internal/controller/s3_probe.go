@@ -35,9 +35,9 @@ import (
 )
 
 // We use minio-go (not aws-sdk-go-v2) because aws-sdk-go-v2 emits
-// `Amz-Sdk-Invocation-Id` / `Amz-Sdk-Request` middleware headers that
-// some proxy chains (notably Cloudflare-fronted Ceph RGW) mangle, breaking
-// SigV4 verification at the backend. minio-go is purpose-built for
+// `Amz-Sdk-Invocation-Id` / `Amz-Sdk-Request` middleware headers. They are
+// part of the signature, and some reverse proxies in front of a store change
+// them, which breaks SigV4 verification at the backend. minio-go is built for
 // S3-compatible backends and avoids those headers entirely.
 
 // A store that stops in the middle of an answer keeps the connection open, and
@@ -83,8 +83,8 @@ type probeResult struct {
 	BucketSecurityReason  string
 	BucketSecurityMessage string
 
-	// Producer-claimed metadata. Per-format ownership of claimedLatestBackup
-	// (see ADR-023 / project_arete_pass3_status_additions memory):
+	// Producer-claimed metadata. Each format has one level that owns
+	// claimedLatestBackup, so that two sources never overwrite each other:
 	//   - wal-g: E1 sentinel parsing OWNS the full LatestBackup struct
 	//     (sentinels are plaintext; size + timestamp + name all available
 	//     here for free). E2 doesn't touch it.
