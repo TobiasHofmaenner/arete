@@ -21,9 +21,11 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -333,4 +335,43 @@ func TestReconcile_E3WithoutAJobDoesNotListAgain(t *testing.T) {
 			t.Errorf("%d full listings for a Job that cannot be built", n)
 		}
 	})
+}
+
+// staleClient answers reads of BackupRepositories with an older state, as the
+// cache does right after a status update.
+type staleClient struct {
+	client.Client
+	br *aretev1alpha1.BackupRepository
+}
+
+func (c staleClient) Get(
+	ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption,
+) error {
+	if br, ok := obj.(*aretev1alpha1.BackupRepository); ok {
+		c.br.DeepCopyInto(br)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcile_FinishedJobIsReadOnceWhenTheCacheIsBehind(t *testing.T) {
+	l := startLifecycle(t, neverValidated("cache-behind"))
+	started := l.reconcile()
+	l.finish(labelLevelE2, 1, "Fatal: wrong password or no key found")
+	l.reconcile()
+	l.wantEvents(eventValidationFailed, eventUnhealthy)
+
+	api := l.r.Client
+	l.r.Client, l.r.APIReader = staleClient{api, started}, api
+	if _, err := l.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Name: l.name}}); err != nil {
+		t.Fatal(err)
+	}
+	l.wantEvents()
+	var runs dto.Metric
+	if err := aretemetrics.ValidationRunsTotal.WithLabelValues(l.name, "restic", labelLevelE2, runRejected).Write(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if n := runs.GetCounter().GetValue(); n != 1 {
+		t.Errorf("one run was counted %v times", n)
+	}
 }

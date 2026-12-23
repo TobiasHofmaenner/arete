@@ -184,6 +184,8 @@ of the GitHub release.
   WAL segment, and wal-g downloaded the segments behind each sample as well.
 - A validator pod that is evicted or drained is replaced within the deadline of
   the Job. It used to fail the Job and report the repository as invalid.
+- A finished validation is counted once in `arete_validation_runs_total`. It was
+  counted twice when the next reconcile still saw the status from before.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
 

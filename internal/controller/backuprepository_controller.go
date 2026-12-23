@@ -182,8 +182,11 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}()
 
+	// Read past the cache. An event of the Job can arrive before the status that
+	// was written for it: the same Job would then be read, counted and reported
+	// a second time, and old conditions would be written back.
 	var br aretev1alpha1.BackupRepository
-	if err := r.Get(ctx, req.NamespacedName, &br); err != nil {
+	if err := r.liveReader().Get(ctx, req.NamespacedName, &br); err != nil {
 		if apierrors.IsNotFound(err) {
 			// BR deleted: drop in-memory state and its metric series, so a
 			// deleted repository does not keep reporting its last values.
