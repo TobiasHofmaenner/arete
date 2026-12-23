@@ -65,6 +65,9 @@ func TestListingQueue(t *testing.T) {
 				t.Fatalf("%s started while a was being listed", n)
 			}
 		}
+		if !q.start("a") {
+			t.Fatal("a lost its turn before leave")
+		}
 		q.leave("a")
 		if got := woken(q); got != "b" {
 			t.Fatalf("woke %q, want b", got)

@@ -24,14 +24,14 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 | Level | What | Cost | Default |
 |---|---|---|---|
 | **E1** | Existence: bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`. Separately, an inventory of the repository (object count + total bytes + oldest/newest) | Probe: trivial (a few small LISTs). Inventory: one LIST request per 1000 objects, see [Full listings](#full-listings) | Always on (`probeInterval`; inventory: `metadataValidationInterval`) |
-| **E2** | Metadata validation — the format's own validator accepts the metadata as well-formed (`wal-g backup-list`, `restic check`) | Low (small reads) | Always on (`metadataValidationInterval`) |
+| **E2** | Metadata validation: the format's own validator accepts the repository (`wal-g backup-list`, `restic check`). For wal-g also completeness: every file of the newest base backup exists, and the WAL behind it has no gap ([details](#what-the-wal-g-checks-prove)) | Low (small reads) | Always on (`metadataValidationInterval`) |
 | **E3** | Sampled retrieval — random subset of objects fully downloaded, decrypted, and verified. **Bounded by fixed object count, not percent**, so cost stays scale-invariant | Bandwidth: bounded by `sampledRetrievalObjects` | Opt-in (`sampledRetrievalInterval`) |
 | **E4** | Full retrieval: full restore-grade read written to a volume of a customer-specified StorageClass, throughput measured. Doubles as RTO performance baseline | Bandwidth: 100% of repo | Opt-in (`fullRetrievalInterval`) |
 
 Beyond per-level validation, arete:
 
 - **Provides a unified inventory and health overview** of every backup repository in the cluster — `kubectl get br` shows status of E2/E3/E4 explicitly per repo
-- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`, `arete_validation_waiting_since_timestamp_seconds`, `arete_validation_valid_until_timestamp_seconds`
+- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_newest_wal_segment_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`, `arete_validation_waiting_since_timestamp_seconds`, `arete_validation_valid_until_timestamp_seconds`
 - **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validations that fail, expire or cannot run, and E4 throughput regression
 - **Emits Kubernetes Events** when the state of a repository changes
 - **Ships a Grafana dashboard** consuming all of the above
@@ -49,6 +49,8 @@ Listing every object of a repository is the heaviest request arete makes. It is 
 A listing is aborted after ten minutes and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
 
 An empty repository is recognised with a single request on every probe and does not wait in line.
+
+The [completeness check](#what-the-wal-g-checks-prove) of a wal-g repository lists all WAL behind the newest base backup, which can be a large part of the repository. It takes part in the same line. While it waits, `BackupComplete` keeps its last result until that expires like any other (see [Expiry](#what-a-validation-condition-says)).
 
 ### Status field provenance
 
@@ -105,9 +107,25 @@ Events are emitted on changes, not on every reconcile. `BackupRepository` is clu
 | Reason | When |
 |---|---|
 | `Healthy`, `Unhealthy`, `HealthUnknown` | `Healthy` changed to True, False or Unknown |
-| `ValidationFailed` | A validator rejected the repository (once per run) |
+| `ValidationFailed` | A validator rejected the repository (once per run), or the newest base backup was found to be incomplete (once) |
 | `ValidationWithoutResult` | A level lost its answer: could not run, was stopped, or expired |
 | `LocationChanged` | The spec points at another repository |
+
+### What the wal-g checks prove
+
+| Condition | True means | It does not prove |
+|---|---|---|
+| `MetadataValid` | `wal-g backup-list` reaches the repository with the configured credentials | anything about a single backup: the command only lists names |
+| `BackupComplete` | Every file of the newest base backup exists (metadata, all tar parts, and the same for the backups a delta backup builds on), and the WAL is archived without a gap from the start of that backup to the newest segment, across timeline switches | that the files can be decrypted, or that older base backups are complete |
+| `FullRetrievalCompleted` | `wal-g backup-fetch` restored the newest base backup and exited 0 | that all tar parts existed (wal-g does not notice a missing one; `BackupComplete` does) or that PostgreSQL starts on the result |
+
+`BackupComplete` is `False` with the reason `BackupFilesMissing` or `WALSegmentsMissing`, and the message names the missing part or the missing range. PostgreSQL ends a recovery to the latest state at the first gap without an error, so a gap silently costs everything after it. A new base backup repairs both cases.
+
+Normal activity is not reported as a fault. A base backup that is still running has no sentinel yet and is ignored. A segment that is missing while later ones exist counts as an upload in progress for one hour. The same hour applies to the last WAL segment of a base backup that has just finished; until it arrives, the backup before it is checked instead (or the condition is `Unknown` with the reason `WALNotYetArchived` if there is no complete one). A result other than `True` counts only if the backup is still the newest one afterwards, so retention cannot cause an alarm. Only the newest base backup is checked.
+
+If the database uses WAL segments of another size than 16 MB, set `WALG_PG_WAL_SIZE` in `spec.s3.extraEnv` to the value the producer uses.
+
+`status.observedNewestWALSegment` and `arete_newest_wal_segment_age_seconds` show the last archived WAL segment. Everything written after it is lost if the database is lost now. The age has no influence on any condition and no alert in the chart: a database nobody writes to archives nothing for days and loses nothing. Compare it with the write activity of the database before alerting on it.
 
 ### Validator strategy: always latest, pinned per arete release
 
@@ -236,7 +254,7 @@ State derivation:
 - **`healthy`** — BR's `Healthy` rollup condition is True
 - **`degraded`** — anything else (broken, in-flight, never-validated)
 
-If a repository was proven good but that result expired, could not be renewed, or belongs to another location, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until a validation gives an answer. A decision made earlier stays as it is.
+If a repository was proven good but that result expired, could not be renewed, or belongs to another location, or if the newest base backup has not been checked for completeness yet, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until a validation gives an answer. A decision made earlier stays as it is.
 
 Stickiness comes for free from the *target system's* immutability rules — e.g., cnpg's `bootstrap.*` field is immutable after Cluster creation, so a state flip after first materialization can't silently flip the bootstrap mode. Surfaced as `ChildApplied=False reason=ImmutableFieldRejected`.
 
@@ -272,6 +290,7 @@ Every reconcile cycle publishes:
 | `arete_e4_throughput_bytes_per_sec{br,format}` | Gauge | RTO baseline |
 | `arete_e4_bytes_transferred{br,format}` | Gauge | Last full-retrieval volume |
 | `arete_backup_age_seconds{br,format}` | Gauge | Freshness alert input |
+| `arete_newest_wal_segment_age_seconds{br,format}` | Gauge | Possible data loss (wal-g only); high values are normal for an idle database |
 | `arete_inventory_objects{br,format}` | Gauge | Repo growth tracking |
 | `arete_inventory_bytes{br,format}` | Gauge | Repo size tracking |
 | `arete_inventory_timestamp_seconds{br,format}` | Gauge | When the inventory was taken (Unix time); 0 if there is none. `time() - x` is its age |
@@ -281,7 +300,7 @@ Every reconcile cycle publishes:
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 12 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
+- `PrometheusRule` with 13 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
 
 A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
 
@@ -341,7 +360,7 @@ The value is recorded in `status.lastForcedE4At` once the resulting E4 Job compl
 
 ### Transient credentials tolerance
 
-If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (typically during a tenant-namespace rebuild from a DR drill) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
+If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (typically during a tenant-namespace rebuild from a DR drill) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires, and `BackupComplete` keeps its last result: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
 
 The `BackupRepositoryConditional` controller cooperates with this: when a BR's `Healthy` rollup is `Unknown` (vs definitively `False`) and the BRC has a prior successful decision, the BRC preserves that decision rather than flipping to `whenDegraded` — preventing the recovery path from being torn down by the very disturbance it's recovering from.
 

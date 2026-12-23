@@ -41,6 +41,7 @@ const (
 	eventValidationNoResult  = "ValidationWithoutResult"
 	eventLocationChanged     = "LocationChanged"
 	eventActionAssess        = "Assess"
+	eventActionCheckBackup   = "CheckBackup"
 	eventActionDropOldResult = "DropResults"
 )
 
@@ -75,6 +76,14 @@ func (r *BackupRepositoryReconciler) recordChanges(
 			r.event(br, corev1.EventTypeWarning, eventValidationFailed, validateAction(l),
 				l.condition+": "+c.Message)
 		}
+	}
+
+	// A failing check of the newest wal-g base backup is repeated on every
+	// probe, so only the change is reported.
+	const complete = aretev1alpha1.ConditionBackupComplete
+	if c := apimeta.FindStatusCondition(after, complete); c != nil && c.Status == metav1.ConditionFalse &&
+		!apimeta.IsStatusConditionFalse(before, complete) {
+		r.event(br, corev1.EventTypeWarning, eventValidationFailed, eventActionCheckBackup, complete+": "+c.Message)
 	}
 
 	for _, l := range validationLevels(br) {

@@ -302,8 +302,10 @@ func attemptReason(c *metav1.Condition) string {
 
 // provenResultLapsed reports whether arete cannot vouch for the repository
 // only because a result that used to be good is too old, could not be
-// renewed, or belongs to another location. The most recent answer of the
-// validator, if there is one at this location, was not a rejection.
+// renewed, or belongs to another location, or because the check of the newest
+// base backup has no answer yet (its last WAL segment may still be on its way).
+// The most recent answer of the validator, if there is one at this location,
+// was not a rejection.
 func provenResultLapsed(br *aretev1alpha1.BackupRepository) bool {
 	for _, l := range validationLevels(br) {
 		if apimeta.IsStatusConditionPresentAndEqual(br.Status.Conditions, l.condition, metav1.ConditionUnknown) &&
@@ -311,7 +313,8 @@ func provenResultLapsed(br *aretev1alpha1.BackupRepository) bool {
 			return true
 		}
 	}
-	return false
+	return e2Level(br).lastRunSucceeded() && apimeta.IsStatusConditionPresentAndEqual(
+		br.Status.Conditions, aretev1alpha1.ConditionBackupComplete, metav1.ConditionUnknown)
 }
 
 // hasResults reports whether st holds anything learned about a repository.
@@ -361,7 +364,7 @@ func discardLocation(br *aretev1alpha1.BackupRepository, note string, now time.T
 	st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = nil, nil
 	st.LastFullRetrieval, st.VerifiedLastSuccessfulFullRetrievalAt = nil, nil
 	st.ClaimedLatestBackup, st.DetectedFormat, st.DetectedVersion = nil, "", ""
-	st.ObservedInventory, st.ObservedGrowth = nil, nil
+	st.ObservedInventory, st.ObservedGrowth, st.ObservedNewestWALSegment = nil, nil, nil
 
 	if br.Spec.FullRetrievalInterval == nil {
 		// Nobody asked for E4 at the new location, so it is not missing.

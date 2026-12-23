@@ -66,11 +66,17 @@ type fakeS3 struct {
 	// delimiter, each counted once however many pages it takes. Requests for
 	// a single key are not walks.
 	recursiveLists int
-	// pageSize limits a page of a recursive listing. 0 means 1000, like S3.
+	// pageSize is the most keys one listing page returns, 1000 like S3 if 0.
 	pageSize int
+	// listedKeys counts the keys returned per listed prefix.
+	listedKeys map[string]int
 	// onWalk, when set, is called for every page of a full walk, before it is
 	// answered and without holding the lock, so it can block.
 	onWalk func(r *http.Request)
+	// before, when set, runs ahead of every request, so a test can change the
+	// store between two requests of the code under test. Set it while nothing
+	// uses the store.
+	before func(r *http.Request)
 
 	srv *httptest.Server
 }
@@ -113,6 +119,8 @@ func newUnstartedFakeS3(t testing.TB) *fakeS3 {
 		objects: map[string]fakeObject{},
 		listErr: map[string]string{},
 		getErr:  map[string]string{},
+
+		listedKeys: map[string]int{},
 	}
 	f.srv = httptest.NewUnstartedServer(f)
 	t.Cleanup(f.srv.Close)
@@ -143,6 +151,17 @@ func (f *fakeS3) put(key, body string, modified time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.objects[key] = fakeObject{body: []byte(body), modified: modified}
+}
+
+// remove deletes every object whose key starts with the given prefix.
+func (f *fakeS3) remove(prefix string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key := range f.objects {
+		if strings.HasPrefix(key, prefix) {
+			delete(f.objects, key)
+		}
+	}
 }
 
 // spec returns a BackupRepositorySpec that points at this server.
@@ -189,6 +208,9 @@ func writeS3Error(w http.ResponseWriter, code string) {
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.before != nil {
+		f.before(r)
+	}
 	f.mu.Lock()
 	onWalk := f.onWalk
 	f.mu.Unlock()
@@ -288,32 +310,31 @@ func (f *fakeS3) serveList(w http.ResponseWriter, q url.Values) {
 	if n, err := strconv.Atoi(q.Get("max-keys")); err == nil {
 		page = min(page, n)
 	}
+	// The continuation token is the last key of the previous page.
+	after := max(q.Get("start-after"), token)
 	keys := make([]string, 0, len(f.objects))
 	for k := range f.objects {
-		// The continuation token is the last key of the previous page.
-		if strings.HasPrefix(k, prefix) && k > token {
+		if strings.HasPrefix(k, prefix) && k > after {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 
 	out := listBucketResult{Name: f.bucket, Prefix: prefix, Delimiter: delimiter, MaxKeys: page}
-	if delimiter == "" && len(keys) > page {
-		keys = keys[:page]
-		out.IsTruncated, out.NextContinuationToken = true, keys[page-1]
-	}
 	seen := map[string]bool{}
+	last := ""
 	for _, k := range keys {
-		rest := strings.TrimPrefix(k, prefix)
-		if delimiter != "" {
-			if i := strings.Index(rest, delimiter); i >= 0 {
-				p := prefix + rest[:i+len(delimiter)]
-				if !seen[p] {
-					seen[p] = true
-					out.CommonPrefixes = append(out.CommonPrefixes, commonPrefix{Prefix: p})
-				}
-				continue
+		if len(out.Contents)+len(out.CommonPrefixes) == page && !seen[commonPrefixOf(k, prefix, delimiter)] {
+			out.IsTruncated, out.NextContinuationToken = true, last
+			break
+		}
+		last = k
+		if p := commonPrefixOf(k, prefix, delimiter); p != "" {
+			if !seen[p] {
+				seen[p] = true
+				out.CommonPrefixes = append(out.CommonPrefixes, commonPrefix{Prefix: p})
 			}
+			continue
 		}
 		o := f.objects[k]
 		out.Contents = append(out.Contents, listContent{
@@ -325,9 +346,23 @@ func (f *fakeS3) serveList(w http.ResponseWriter, q url.Values) {
 		})
 	}
 	out.KeyCount = len(out.Contents) + len(out.CommonPrefixes)
+	f.listedKeys[prefix] += out.KeyCount
 	w.Header().Set("Content-Type", "application/xml")
 	_, _ = fmt.Fprint(w, xml.Header)
 	_ = xml.NewEncoder(w).Encode(out)
+}
+
+// commonPrefixOf returns the common prefix that a listing reports instead of
+// key, or "" when it reports the key itself.
+func commonPrefixOf(key, prefix, delimiter string) string {
+	if delimiter == "" {
+		return ""
+	}
+	dir, _, found := strings.Cut(strings.TrimPrefix(key, prefix), delimiter)
+	if !found {
+		return ""
+	}
+	return prefix + dir + delimiter
 }
 
 func (f *fakeS3) serveObject(w http.ResponseWriter, r *http.Request, key string) {

@@ -18,12 +18,10 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 
@@ -76,6 +74,11 @@ type probeResult struct {
 	DetectedVersion      string
 	LastSuccessfulBackup *metav1.Time
 	LatestBackup         *aretev1alpha1.LatestBackupStatus // wal-g only at E1; nil for restic
+
+	// NewestWALSegment and BackupComplete exist for wal-g only and are filled
+	// in by probeWalg, not by probeRepository.
+	NewestWALSegment *aretev1alpha1.WALSegmentStatus
+	BackupComplete   *metav1.Condition
 
 	// BackupStateErr is non-nil when the probe reached the store but could
 	// not determine whether a backup exists: the listing failed, the format's
@@ -371,58 +374,31 @@ type walgSentinel struct {
 func readWalgSentinel(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (string, *metav1.Time, *aretev1alpha1.LatestBackupStatus, error) {
-	const suffix = "_backup_stop_sentinel.json"
-
-	// wal-g writes one sentinel per basebackup at the top of
-	// `<prefix>/basebackups_005/`. List that subdir non-recursively to skip
-	// per-backup tar_partitions noise — sentinels live alongside the
-	// per-backup subdirs as direct children.
+	// wal-g writes one sentinel per base backup at the top of
+	// `<prefix>/basebackups_005/`, next to the per-backup directories.
 	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	listPrefix := spec.S3.Prefix + "/basebackups_005/"
-
-	var sentinels []minio.ObjectInfo
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
-		Prefix:    listPrefix,
-		Recursive: false,
-	}) {
-		if obj.Err != nil {
-			return "", nil, nil, fmt.Errorf("list %s: %w", listPrefix, obj.Err)
-		}
-		if strings.HasSuffix(obj.Key, suffix) {
-			sentinels = append(sentinels, obj)
-		}
+	store := newWalgStore(client, spec)
+	backups, err := store.backups(listCtx)
+	if err != nil {
+		return "", nil, nil, err
 	}
-	if len(sentinels) == 0 {
+	if len(backups) == 0 {
 		return "", nil, nil, nil
 	}
-	// Pick the most recent sentinel.
-	sort.Slice(sentinels, func(i, j int) bool {
-		return sentinels[i].LastModified.After(sentinels[j].LastModified)
-	})
-	latestKey := sentinels[0].Key
-
-	body, err := getObjectBody(ctx, client, spec.S3.Bucket, latestKey)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("read sentinel %s: %w", latestKey, err)
-	}
+	newest := backups[0]
 	var s walgSentinel
-	if err := json.Unmarshal(body, &s); err != nil {
-		return "", nil, nil, fmt.Errorf("parse sentinel %s: %w", latestKey, err)
+	if err := store.sentinel(ctx, newest.name, &s); err != nil {
+		return "", nil, nil, err
 	}
 
 	version := fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
-	createdAt := parseWalgTime(s.FinishTime, sentinels[0].LastModified)
+	createdAt := parseWalgTime(s.FinishTime, newest.completed)
 	ts := metav1.NewTime(createdAt)
 
-	// backup_name is the sentinel filename minus the path + suffix:
-	//   basebackups_005/base_<wal-lsn>_backup_stop_sentinel.json
-	//   →  base_<wal-lsn>
-	name := strings.TrimSuffix(strings.TrimPrefix(latestKey, listPrefix), suffix)
-
 	latest := &aretev1alpha1.LatestBackupStatus{
-		Name:      name,
+		Name:      newest.name,
 		CreatedAt: ts,
 		SizeBytes: *resource.NewQuantity(s.CompressedSize, resource.BinarySI),
 	}

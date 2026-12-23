@@ -39,14 +39,16 @@ import (
 // repository. It is by far the heaviest load arete puts on a store, so
 //
 //   - one repository at a time is listed, in the order in which they asked
-//     (listingQueue),
+//     (listingQueue). The check of the newest wal-g base backup, whose listing
+//     can be nearly as long, takes part in this (probeWalg),
 //   - every repository has its own fixed point in the interval at which its
 //     listing comes due (nextInventory),
 //   - one walk serves both consumers, the inventory and the WAL sample of E3
 //     (walkRepository).
 
-// inventoryTimeout bounds one full listing, and with it how long a store that
-// stops answering can keep the other repositories waiting.
+// inventoryTimeout bounds one full listing. Together with walgCheckTimeout it
+// is how long a store that stops answering can keep the other repositories
+// waiting.
 const inventoryTimeout = 10 * time.Minute
 
 // inventoryRetryInterval is how long arete waits before listing a repository
@@ -75,12 +77,16 @@ type listingQueue struct {
 	wake chan event.GenericEvent
 }
 
-// start reports whether the named repository may be listed now. If not, the
-// repository is in the line afterwards. A true must be followed by leave.
+// start reports whether the named repository may be listed now, which stays
+// true until leave. If not, the repository is in the line afterwards. A true
+// must be followed by leave.
 func (q *listingQueue) start(name string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.running == name {
+		return true
+	}
 	if !slices.Contains(q.waiting, name) {
 		q.waiting = append(q.waiting, name)
 	}

@@ -512,11 +512,16 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 	moved := e2Only("moved", t0)
 	moved.Spec.S3.Prefix = "tenant/data-v2"
 	discardObsoleteResults(moved, t1)
+	// The newest base backup of a wal-g repository waits for its last segment.
+	pending := unknown(e2Only("pending", t0), aretev1alpha1.ReasonWALNotYetArchived)
+	setCond(pending, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
+	setCond(pending, aretev1alpha1.ConditionBackupComplete, condUnknown(aretev1alpha1.ReasonWALNotYetArchived, "x"))
 
 	for name, br := range map[string]*aretev1alpha1.BackupRepository{
 		"expired":     unknown(e2Only("expired", t0), aretev1alpha1.ReasonValidationOverdue),
 		"not started": unknown(e2Only("blocked", t0), aretev1alpha1.ReasonValidationJobRefused),
 		"moved":       unknown(moved, aretev1alpha1.ReasonLocationChanged),
+		"pending":     pending,
 	} {
 		t.Run(name+", no decision yet", func(t *testing.T) {
 			brc := decide(t, br.DeepCopy(), "")
