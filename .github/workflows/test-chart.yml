@@ -47,6 +47,9 @@ jobs:
       - name: Lint the chart and validate the rendered manifests
         run: make lint-chart
 
+      - name: Test the alerting rules
+        run: make test-alerts
+
       - name: Create kind cluster
         run: make setup-test-e2e KIND_CLUSTER=chart
 

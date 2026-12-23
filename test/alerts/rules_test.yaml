@@ -1,0 +1,125 @@
+# Unit tests for the chart's alerting rules, run with "make test-alerts".
+# Times are minutes after the start of the test, which is time() = 0.
+rule_files:
+  - ../../bin/alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - name: an expired result alerts, also when the metric no longer changes
+    interval: 1m
+    input_series:
+      # Expires after one hour (3600 s) and is never renewed.
+      - series: arete_validation_valid_until_timestamp_seconds{br="old", format="restic", level="e2", pod="a"}
+        values: 3600x100
+      # Renewed after 50 minutes.
+      - series: arete_validation_valid_until_timestamp_seconds{br="renewed", format="restic", level="e2", pod="a"}
+        values: 3600x49 36000x50
+      # Renewed by a new controller pod while the old pod's series is left.
+      - series: arete_validation_valid_until_timestamp_seconds{br="restarted", format="wal-g", level="e3", pod="a"}
+        values: 3600x100
+      - series: arete_validation_valid_until_timestamp_seconds{br="restarted", format="wal-g", level="e3", pod="b"}
+        values: _x50 36000x50
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: AreteValidationStopped
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: AreteValidationStopped
+        exp_alerts:
+          - exp_labels: {severity: critical, br: old, format: restic, level: e2}
+            exp_annotations:
+              summary: "BackupRepository old: no successful e2 validation in time"
+              description: |
+                The last successful e2 validation of
+                old expired at 1970-01-01 01:00:00 +0000 UTC and no
+                newer one succeeded. Either every run fails or cannot start
+                (kubectl describe br old), or the controller no
+                longer processes this repository (check status.lastProbedAt and
+                the controller's log).
+
+  - name: a level without an answer alerts, also across a controller restart
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="a"}
+        values: -1x60
+      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="b"}
+        values: _x59 -1x100
+      # Good, rejected, and without an answer for an hour only.
+      - series: arete_condition_state{br="good", format="restic", condition="MetadataValid", pod="b"}
+        values: 1x160
+      - series: arete_condition_state{br="rejected", format="restic", condition="MetadataValid", pod="b"}
+        values: 0x160
+      - series: arete_condition_state{br="new", format="restic", condition="MetadataValid", pod="b"}
+        values: -1x60 1x100
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: AreteValidationWithoutResult
+        exp_alerts: []
+      - eval_time: 125m
+        alertname: AreteValidationWithoutResult
+        exp_alerts:
+          - exp_labels: {severity: critical, br: blocked, format: restic, condition: MetadataValid}
+            exp_annotations:
+              summary: "BackupRepository blocked has no current result for MetadataValid"
+              description: |
+                arete could not validate blocked (format restic)
+                for over 2h: MetadataValid is Unknown. This is not a verdict on
+                the backup, but nothing proves that it is good either. The reason
+                and message of the condition name the cause:
+                kubectl describe br blocked
+    promql_expr_test:
+      # Only a rejection is reported as a failing validation.
+      - eval_time: 125m
+        expr: count by (br) (ALERTS{alertname="AreteMetadataValidationFailing", alertstate="firing"})
+        exp_samples:
+          - labels: '{br="rejected"}'
+            value: 1
+
+  - name: a validation that waits for its turn alerts, one that cannot start has other alerts
+    interval: 1m
+    input_series:
+      # Due after ten minutes (600 s).
+      - series: arete_validation_waiting_since_timestamp_seconds{br="queued", format="restic", level="e2", reason="LimitReached", pod="a"}
+        values: _x10 600x200
+      - series: arete_validation_waiting_since_timestamp_seconds{br="listing", format="walg", level="e3", reason="ListingPending", pod="a"}
+        values: _x10 600x200
+      - series: arete_validation_waiting_since_timestamp_seconds{br="refused", format="restic", level="e2", reason="StartFailed", pod="a"}
+        values: _x10 600x200
+      # Started after an hour.
+      - series: arete_validation_waiting_since_timestamp_seconds{br="started", format="restic", level="e2", reason="LimitReached", pod="a"}
+        values: _x10 600x59 stale
+    promql_expr_test:
+      - eval_time: 140m
+        expr: count by (br) (ALERTS{alertname="AreteValidationWaiting", alertstate="firing"})
+        exp_samples: []
+      - eval_time: 150m
+        expr: count by (br) (ALERTS{alertname="AreteValidationWaiting", alertstate="firing"})
+        exp_samples:
+          - labels: '{br="queued"}'
+            value: 1
+          - labels: '{br="listing"}'
+            value: 1
+
+  - name: an inventory that is not renewed, or was never taken
+    interval: 5m
+    input_series:
+      - series: arete_inventory_timestamp_seconds{br="old", format="restic", pod="a"}
+        values: 3600x900
+      - series: arete_inventory_timestamp_seconds{br="never", format="restic", pod="a"}
+        values: _x720 0x240
+      - series: arete_inventory_timestamp_seconds{br="renewed", format="restic", pod="a"}
+        values: 3600x360 108000x540
+    promql_expr_test:
+      - eval_time: 60h
+        expr: count by (br) (ALERTS{alertname="AreteInventoryOutdated", alertstate="firing"})
+        exp_samples:
+          - labels: '{br="old"}'
+            value: 1
+      - eval_time: 72h
+        expr: count by (br) (ALERTS{alertname="AreteInventoryOutdated", alertstate="firing"})
+        exp_samples:
+          - labels: '{br="old"}'
+            value: 1
+          - labels: '{br="never"}'
+            value: 1
