@@ -180,3 +180,95 @@ tests:
         exp_samples:
           - labels: '{alertname="AreteBackupIncomplete", br="gap"}'
             value: 1
+
+  # Without the controller every series of arete ends, and with them the alerts
+  # about repositories. The number of workers per controller is exported from
+  # the start of the controllers on, with or without a BackupRepository.
+  - name: arete is gone
+    interval: 1m
+    input_series:
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x89 stale
+      - series: arete_condition_state{br="broken", format="restic", condition="Healthy", pod="a"}
+        values: 0x89 stale
+      # Another operator with a controller of a similar name proves nothing.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepository", pod="other"}
+        values: 1x300
+    alert_rule_test:
+      - eval_time: 105m
+        alertname: AreteNotRunning
+        exp_alerts: []
+      - eval_time: 115m
+        alertname: AreteNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "arete is not running, so nobody checks the backups"
+              description: |
+                For 20 minutes the metrics of arete's controllers have been missing or
+                have disappeared again and again. Until this is resolved the other
+                alerts of arete are silent, and an alert about a repository that
+                resolved in this time says nothing about its backups. Either the
+                manager does not run, keeps restarting or does not get the leader
+                election lease (kubectl get pods -A -l app.kubernetes.io/name=arete),
+                or Prometheus cannot read its metrics.
+    promql_expr_test:
+      - eval_time: 80m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteBackupRepositoryUnhealthy"}'
+            value: 1
+      # It lasts until arete is back.
+      - eval_time: 300m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteNotRunning"}'
+            value: 1
+
+  - name: a new installation without a BackupRepository does not alert
+    interval: 1m
+    input_series:
+      # Prometheus knows the rules a few minutes before it finds the manager.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: _x5 1x200
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []
+
+  - name: one interruption and single failed scrapes do not alert
+    interval: 1m
+    input_series:
+      # The node fails: eight minutes until another pod works. Later one scrape
+      # in ten fails.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x59 stale
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="b"}
+        values: _x68 1x59 stale 1x8 stale 1x8 stale 1x8 stale 1x8 stale 1x8 stale 1x60
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []
+
+  - name: a manager that crashes again and again alerts
+    interval: 1m
+    input_series:
+      # Two minutes of work, then five minutes of back-off.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x59 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale
+    promql_expr_test:
+      - eval_time: 90m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteNotRunning"}'
+            value: 1
+
+  - name: a Prometheus that keeps only arete's own metrics does not alert
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="good", format="restic", condition="Healthy", pod="a"}
+        values: 1x200
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []

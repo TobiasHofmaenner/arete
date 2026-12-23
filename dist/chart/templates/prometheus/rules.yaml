@@ -14,6 +14,42 @@ spec:
   - name: arete.health
     interval: 1m
     rules:
+    # arete itself is gone. All its series end with it, so every other alert
+    # here falls silent, and one that was firing resolves. The first metric is
+    # exported for each controller as soon as it runs, with or without a
+    # BackupRepository, so a new installation does not alert. The controller
+    # name is one that only arete has. The second metric is for a Prometheus
+    # that keeps only metrics named arete_*.
+    #
+    # Two minutes without either within ten count as "gone", for 20 minutes in
+    # a row. A manager that crashes again and again comes back for a moment each
+    # time, which would restart a plain "for". A restart, a node that fails or
+    # a single failed scrape do not last that long.
+    #
+    # absent() sees all clusters together: a Prometheus that collects several
+    # of them only notices when arete is gone everywhere.
+    - alert: AreteNotRunning
+      expr: |
+        count_over_time(
+          absent(
+            controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional"}
+            or arete_condition_state
+          )[10m:1m]
+        ) >= 2
+      for: 20m
+      labels:
+        severity: critical
+      annotations:
+        summary: "arete is not running, so nobody checks the backups"
+        description: |
+          For 20 minutes the metrics of arete's controllers have been missing or
+          have disappeared again and again. Until this is resolved the other
+          alerts of arete are silent, and an alert about a repository that
+          resolved in this time says nothing about its backups. Either the
+          manager does not run, keeps restarting or does not get the leader
+          election lease (kubectl get pods -A -l app.kubernetes.io/name=arete),
+          or Prometheus cannot read its metrics.
+
     # The most direct alert: any BR's overall Health rolled up to False.
     # 1h gives one E1 cycle (probeInterval defaults to 10m) several
     # chances to clear before paging.
@@ -168,10 +204,10 @@ spec:
     # which that happens (last success + the level's interval + an allowance
     # for the run itself and the queue), and Prometheus compares it with the
     # clock. That also works when arete no longer reconciles the repository
-    # and its conditions stay at their last value, so this alert does not
-    # depend on any other signal from arete. It follows the interval of each
-    # repository and covers every level that has one; an E4 started by hand
-    # does not expire.
+    # and its conditions stay at their last value. It does not work when the
+    # manager is gone, because the series ends with it: see AreteNotRunning.
+    # It follows the interval of each repository and covers every level that
+    # has one; an E4 started by hand does not expire.
     #
     # `max by` collapses across pod labels: during a restart of the
     # controller the old pod's series are still there for a few minutes.
@@ -230,6 +266,10 @@ spec:
     #
     # The metric is the time the run became due, not a duration, so the alert
     # also fires while the controller hangs.
+    #
+    # Aggregated without the reason, which can change from probe to probe (an
+    # E3 run of a wal-g repository waits for a slot and for a listing). With it
+    # every change would start "for" again. The annotation looks it up.
     - alert: AreteValidationWaiting
       expr: |
         time() - max by (br, format, level) (
@@ -266,10 +306,6 @@ spec:
         and arete_e4_throughput_bytes_per_sec > 0
       for: 1h
       labels:
-    #
-    # Aggregated without the reason, which can change from probe to probe (an
-    # E3 run of a wal-g repository waits for a slot and for a listing). With it
-    # every change would start "for" again. The annotation looks it up.
         severity: warning
       annotations:
         summary: "BackupRepository {{`{{ $labels.br }}`}} E4 throughput regressed >30%"

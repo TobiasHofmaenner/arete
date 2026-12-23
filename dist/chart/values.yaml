@@ -71,7 +71,9 @@ prometheus:
   enable: false
   # rules: install the bundled PrometheusRule with arete-specific alerts.
   # Independent of the ServiceMonitor — you can scrape via your own
-  # ServiceMonitor while still consuming the canned alerts.
+  # ServiceMonitor while still consuming the canned alerts. The alert
+  # AreteNotRunning fires when Prometheus does not get arete's metrics, also
+  # because nothing scrapes them.
   rules:
     enable: false
     # additionalLabels lets the rules satisfy your Prometheus operator's

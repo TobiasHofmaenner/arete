@@ -65,6 +65,11 @@ of the GitHub release.
   an answer as `result="incomplete"`. They were counted as `failure`.
 - `status.observedBackupLocation` of a `BackupRepositoryConditional`: the
   repository in which it last saw a finished backup.
+- Alert `AreteNotRunning` (critical): the metrics of arete's controllers have been
+  missing, or have kept disappearing, for 20 minutes. The other alerts fall
+  silent when arete stops, and those that were firing resolve. It also fires when
+  Prometheus does not scrape arete, or drops the metric
+  `controller_runtime_max_concurrent_reconciles` and all of `arete_*`.
 - ClusterRoles `backuprepositoryconditional-admin-role`, `-editor-role` and
   `-viewer-role`, to be bound to people who work with this kind. arete does not
   use them. Whoever may create a `BackupRepositoryConditional` can let arete

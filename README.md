@@ -32,7 +32,7 @@ Beyond per-level validation, arete:
 
 - **Provides a unified inventory and health overview** of every backup repository in the cluster — `kubectl get br` shows status of E2/E3/E4 explicitly per repo
 - **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_newest_wal_segment_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`, `arete_validation_waiting_since_timestamp_seconds`, `arete_validation_valid_until_timestamp_seconds`
-- **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validations that fail, expire or cannot run, and E4 throughput regression
+- **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validations that fail, expire or cannot run, E4 throughput regression, and for arete itself not running
 - **Emits Kubernetes Events** when the state of a repository changes
 - **Optionally drives downstream resources** via `BackupRepositoryConditional` — pick one of several manifests based on observed BR state (e.g., a Postgres cluster bootstraps via recovery vs initdb depending on whether backups exist)
 
@@ -149,7 +149,7 @@ arete uses **one validator container image per format**, pinned to one version o
 If arete is running, your backups are in one of three states:
 1. Safe.
 2. arete is loudly screaming they aren't.
-3. arete itself is not running (observable from outside).
+3. arete itself is not running. This has to be noticed from outside: the chart's alert `AreteNotRunning` fires when arete's metrics are missing (see [Observability](#observability)).
 
 There is no fourth state. No `ignoreErrors`, no `skipMetadataValidation`, no `pause`/`suspend`, no soft-fail tier on `Healthy`. If you don't want guarding, delete the CR.
 
@@ -339,7 +339,9 @@ Every reconcile cycle publishes:
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.enable` and `prometheus.rules.enable`)
+- `PrometheusRule` with alerts covering arete itself, Health rollup (False and Unknown), Reachable, BackupCurrent, BackupComplete, per-layer failures, validations without a result, expired results, validations that wait too long, outdated inventory, throughput regression (gated by `prometheus.enable` and `prometheus.rules.enable`)
+
+All metrics come from the running manager. When it stops, every alert about a repository falls silent, and one that was firing resolves. `AreteNotRunning` covers this case: it fires when the metrics of arete's controllers have been missing, or have kept disappearing, for 20 minutes. That includes a manager that crashes again and again, and a Prometheus that does not scrape arete or is not allowed to. An installation without any `BackupRepository` does not raise it. With one Prometheus for several clusters it only fires when arete is gone in all of them.
 
 ## Validation Jobs
 
