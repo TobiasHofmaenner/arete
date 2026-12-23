@@ -213,6 +213,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		before = br.DeepCopy()
 	}
+	recordKnownBackup(&br, false)
 
 	creds, err := resolveCredentials(ctx, r.Client, &br)
 	if err != nil {
@@ -1167,6 +1168,7 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	}
 	recordSuccess(&st.VerifiedLastSuccessfulFullRetrievalAt, e4.levelOutcome)
 	st.FullRetrievalStartedAt = e4.unread
+	recordKnownBackup(br, p.BackupListed)
 
 	metadataValid := settleLevel(br, e2Level(br), e2.levelOutcome, now.Time)
 	sampledIntegrityValid := settleLevel(br, e3Level(br), e3, now.Time)

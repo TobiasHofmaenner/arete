@@ -152,7 +152,8 @@ spec:
                     - the store, asked again right before the manifest is applied, holds
                       no object under the prefix, and no deleted one either as far as the
                       credentials may list object versions,
-                    - this object has not seen a backup in that repository before.
+                    - arete never knew of a backup in that repository, as far as the status
+                      of the BackupRepository and of this object say.
                   Otherwise nothing is applied, and the Decided condition says why.
                   If nil, no resource is applied in this state.
                 properties:
@@ -362,10 +363,11 @@ spec:
                 type: string
               observedBackupLocation:
                 description: |-
-                  observedBackupLocation is the repository in which a finished backup was
-                  last seen: format, endpoint, bucket and prefix, as in the
-                  BackupRepository's status.observedLocation. If that repository is empty
-                  later, its backups were deleted, and whenEmpty is not applied.
+                  observedBackupLocation is copied from the BackupRepository while that
+                  describes a repository in which it knows of a finished backup, now or
+                  earlier. It is kept here because the BackupRepository can be created
+                  again. If the repository is empty later, its backups were deleted, and
+                  whenEmpty is not applied.
                 type: string
               observedGeneration:
                 description: observedGeneration is the .metadata.generation this status

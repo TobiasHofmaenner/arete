@@ -291,7 +291,7 @@ A `BackupRepository` may have zero, one, or many BRCs pointing at it. Repos with
 Initialising an empty database although backups exist cannot be undone, so `whenEmpty` needs more than a status that shows no backup and no objects. Each time before the manifest is applied, all of this has to hold:
 
 1. **The status is a current proof.** It describes the location in the current spec (`observedLocation`, `observedGeneration`), the last probe reached the store, and the inventory of zero objects is younger than three `probeInterval`s and not older than the `BackupRepositoryConditional`.
-2. **The repository held no backup before**, as far as arete knows: `status.observedBackupLocation` of the `BackupRepositoryConditional` records the repository in which it last saw a finished backup.
+2. **The repository held no backup before**, as far as arete ever knew. `status.observedBackupLocation` of the `BackupRepository` records the location in which arete last knew of one: a backup was listed or claimed there, or a sampled or full retrieval succeeded. It stays when the backup is gone. The `BackupRepositoryConditional` keeps a copy, because the `BackupRepository` can be created again.
 3. **The store confirms it.** arete lists the prefix again, and then the object versions under it. In a versioned bucket, older versions and delete markers show that something was deleted.
 4. **Neither object has changed** since, according to the API server.
 
@@ -306,7 +306,7 @@ If a decision was made earlier, `RepositoryUnproven` does not take it back: `Dec
 
 A new repository needs no help. It is initialised after its first probe, or after the second if the first one ran before the `BackupRepositoryConditional` existed.
 
-Listing object versions needs the permission `s3:ListBucketVersions` on the bucket. If the credentials lack it, or the store does not support the request, arete cannot tell a wiped prefix from an unused one. It then applies `whenEmpty` and says in the message of `Decided` that it did not check for deleted backups, because it would otherwise block every new repository there. Initialising does not remove deleted backups from a versioned bucket; they stay until a lifecycle rule expires them. Grant the permission to have them noticed in time.
+Listing object versions needs the permission `s3:ListBucketVersions` on the bucket. If the credentials lack it, or the store does not support the request, arete cannot tell a wiped prefix from an unused one, unless it saw a backup there itself. It then applies `whenEmpty` and says in the message of `Decided` that it did not check for deleted backups, because it would otherwise block every new repository there. Initialising does not remove deleted backups from a versioned bucket; they stay until a lifecycle rule expires them. Grant the permission to have them noticed in time.
 
 ### Authoring variants with Kustomize
 

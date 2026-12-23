@@ -586,6 +586,14 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedLocation string `json:"observedLocation,omitempty"`
 
+	// observedBackupLocation is the repository in which arete last knew of a
+	// finished backup, in the form of observedLocation: one was listed or
+	// claimed there, or a retrieval (E3, E4) succeeded. It stays when the backup
+	// disappears. A repository that was seen with a backup is not a new one, so
+	// a BackupRepositoryConditional does not apply whenEmpty when it is empty.
+	// +optional
+	ObservedBackupLocation string `json:"observedBackupLocation,omitempty"`
+
 	// locationChangedAt is when arete last noticed that the spec points at a
 	// different repository than before. Unset if that never happened.
 	// +optional

@@ -122,8 +122,9 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		aretev1alpha1.BRConditionalBackupRepositoryFound, metav1.ConditionTrue,
 		aretev1alpha1.BRConditionalReasonOK, fmt.Sprintf("resolved %q", br.Name))
 
-	if backupSeen(&br) {
-		brc.Status.ObservedBackupLocation = br.Status.ObservedLocation
+	// Kept here as well, because the BackupRepository can be created again.
+	if seen := br.Status.ObservedBackupLocation; seen != "" && seen == br.Status.ObservedLocation {
+		brc.Status.ObservedBackupLocation = seen
 	}
 
 	// 2. Derive state and pick variant. The first decision needs a status that

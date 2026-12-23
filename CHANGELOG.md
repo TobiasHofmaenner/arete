@@ -63,8 +63,9 @@ of the GitHub release.
   influences no condition, because an idle database archives nothing.
 - `arete_validation_runs_total` counts runs that were stopped before they gave
   an answer as `result="incomplete"`. They were counted as `failure`.
-- `status.observedBackupLocation` of a `BackupRepositoryConditional`: the
-  repository in which it last saw a finished backup.
+- `status.observedBackupLocation` of a `BackupRepository`: the location in which
+  arete last knew of a finished backup, also after that backup is gone. A
+  `BackupRepositoryConditional` keeps a copy in a field of the same name.
 - Alert `AreteNotRunning` (critical): the metrics of arete's controllers have been
   missing, or have kept disappearing, for 20 minutes. The other alerts fall
   silent when arete stops, and those that were firing resolve. It also fires when
@@ -163,8 +164,8 @@ of the GitHub release.
   found empty after the object was created. If the last probe was before that,
   it waits for the next one, which takes up to one `probeInterval`.
 - A `BackupRepositoryConditional` refuses `whenEmpty`, with the reason
-  `RepositoryNotNew`, if the repository is empty but held data before: it saw a
-  finished backup there earlier, or the bucket still has versions or delete
+  `RepositoryNotNew`, if the repository is empty but held data before: arete knew
+  of a finished backup there earlier, or the bucket still has versions or delete
   markers of deleted objects. To start from scratch, point the
   `BackupRepository` at an unused prefix. The second check needs the permission
   `s3:ListBucketVersions`. Without it `whenEmpty` is applied as before, and the

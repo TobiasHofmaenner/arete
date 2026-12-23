@@ -677,6 +677,14 @@ spec:
                   different repository than before. Unset if that never happened.
                 format: date-time
                 type: string
+              observedBackupLocation:
+                description: |-
+                  observedBackupLocation is the repository in which arete last knew of a
+                  finished backup, in the form of observedLocation: one was listed or
+                  claimed there, or a retrieval (E3, E4) succeeded. It stays when the backup
+                  disappears. A repository that was seen with a backup is not a new one, so
+                  a BackupRepositoryConditional does not apply whenEmpty when it is empty.
+                type: string
               observedGeneration:
                 description: observedGeneration is the .metadata.generation last reconciled.
                 format: int64

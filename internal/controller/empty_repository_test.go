@@ -470,6 +470,212 @@ func TestEmpty_RemembersABackup(t *testing.T) {
 	})
 }
 
+// startWalg runs a new BackupRepository of a wal-g repository, with a complete
+// base backup from three hours ago.
+func startWalg(t *testing.T, name string) (*lifecycle, walgRepo) {
+	t.Helper()
+	br := newRepository(name)
+	br.Spec.Format, br.Spec.S3.Prefix = aretev1alpha1.BackupFormatWalg, walgPrefix
+	l := startLifecycle(t, br)
+	l.s3.deleteAll()
+	w := walgRepo{l.s3, t}
+	w.backup(1, 5, 7, time.Now().Add(-3*time.Hour), "")
+	w.wal(1, 5, 20, time.Now().Add(-2*time.Hour))
+	return l, w
+}
+
+// asOlderVersion turns the status into one of a version that recorded neither
+// the location nor that it held a backup.
+func (l *lifecycle) asOlderVersion(change func(*aretev1alpha1.BackupRepositoryStatus)) {
+	l.t.Helper()
+	l.setStatus(func(br *aretev1alpha1.BackupRepository) {
+		br.Status.ObservedLocation, br.Status.ObservedBackupLocation = "", ""
+		change(&br.Status)
+	})
+}
+
+// The backups are gone without a trace in the store, and the conditional was
+// created after that. Only the BackupRepository knows of them.
+func TestEmpty_BackupRepositoryRemembers(t *testing.T) {
+	keep := func(*aretev1alpha1.BackupRepositoryStatus) {}
+	noClaims := func(st *aretev1alpha1.BackupRepositoryStatus) {
+		st.ClaimedLastSuccessfulBackup, st.ClaimedLatestBackup = nil, nil
+	}
+	succeeded := mtime(time.Now().Add(-time.Hour))
+	unreachable := func(l *lifecycle) {
+		l.s3.bucketErr = "Broken"
+		l.reconcile()
+		l.s3.bucketErr = ""
+	}
+	start := map[aretev1alpha1.BackupFormat]func(*testing.T) *lifecycle{
+		aretev1alpha1.BackupFormatRestic: func(t *testing.T) *lifecycle { return startLifecycle(t, newRepository("wiped")) },
+		aretev1alpha1.BackupFormatWalg:   func(t *testing.T) *lifecycle { l, _ := startWalg(t, "wiped"); return l },
+	}
+	for name, tc := range map[string]struct {
+		formats string
+		learn   func(*lifecycle)
+	}{
+		"a backup was listed": {"restic walg", func(l *lifecycle) { l.reconcile() }},
+		"versions are not listed": {"restic walg", func(l *lifecycle) {
+			l.s3.versions = "AccessDenied"
+			l.reconcile()
+		}},
+		"a backup was listed and could not be read": {"walg", func(l *lifecycle) {
+			l.s3.getErr[walgPrefix+"/basebackups_005/base_"+segName(1, 5)+walgSentinelSuffix] = "AccessDenied"
+			if br := l.reconcile(); br.Status.ClaimedLastSuccessfulBackup != nil {
+				l.t.Fatal("the test does not reach the state it is about")
+			}
+		}},
+		"a backup was listed before the store failed": {"restic", func(l *lifecycle) {
+			l.s3.put("tenant/data/snapshots/bbb", "x", time.Now())
+			l.s3.pageSize = 1
+			l.s3.before = func(r *http.Request) {
+				if strings.Contains(r.URL.Query().Get("continuation-token"), "/snapshots/") {
+					l.s3.bucketErr = "Broken"
+				}
+			}
+			if br := l.reconcile(); br.Status.ClaimedLastSuccessfulBackup != nil {
+				l.t.Fatal("the test does not reach the state it is about")
+			}
+			l.s3.before, l.s3.bucketErr = nil, ""
+			l.setStatus(func(br *aretev1alpha1.BackupRepository) { // so that wipe can change it
+				br.Status.ObservedInventory = &aretev1alpha1.InventoryStatus{ObjectCount: 3}
+			})
+		}},
+		// Made and deleted between two probes. The result arrives together with
+		// the probe that finds the repository empty.
+		"only a validator saw a backup": {"restic", func(l *lifecycle) {
+			l.s3.remove("tenant/data/snapshots/")
+			if br := l.reconcile(); br.Status.ObservedBackupLocation != "" {
+				l.t.Fatal("the test does not reach the state it is about")
+			}
+			l.finish(labelLevelE2, 0, `[{"time":"2026-01-02T03:04:05Z","id":"abc","short_id":"abc"}]`)
+		}},
+		"claimed by an older version, store unreachable since": {"restic walg", func(l *lifecycle) {
+			l.reconcile()
+			l.asOlderVersion(keep)
+			unreachable(l)
+		}},
+		"claimed by an older version, credentials missing since": {"restic walg", func(l *lifecycle) {
+			l.reconcile()
+			l.asOlderVersion(keep)
+			secret := l.deleteCredentials()
+			l.r.credsTransient.Store(client.ObjectKey{Name: l.name}, time.Now().Add(-10*time.Minute))
+			l.reconcile()
+			l.create(secret)
+		}},
+		"full retrieval with an older version": {"walg", func(l *lifecycle) {
+			l.reconcile()
+			l.asOlderVersion(func(st *aretev1alpha1.BackupRepositoryStatus) {
+				noClaims(st)
+				st.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{
+					CompletedAt: *succeeded, TriggerSource: aretev1alpha1.TriggerSourceManual,
+				}
+				setCondition(&st.Conditions, aretev1alpha1.ConditionFullRetrievalCompleted, goodResult)
+			})
+		}},
+		"sampled retrieval with an older version": {"walg", func(l *lifecycle) {
+			l.reconcile()
+			l.asOlderVersion(func(st *aretev1alpha1.BackupRepositoryStatus) {
+				noClaims(st)
+				st.VerifiedLastSampledRetrievalAt = succeeded
+				setCondition(&st.Conditions, aretev1alpha1.ConditionSampledIntegrityValid, goodResult)
+			})
+		}},
+		"moved away and back": {"restic walg", func(l *lifecycle) {
+			l.reconcile()
+			for _, prefix := range []string{"tenant/unused", l.get().Spec.S3.Prefix} {
+				l.s3.deleteAll()
+				l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Prefix = prefix })
+				l.reconcile()
+			}
+		}},
+	} {
+		for format := range strings.FieldsSeq(tc.formats) {
+			t.Run(name+", "+format, func(t *testing.T) {
+				l := start[aretev1alpha1.BackupFormat(format)](t)
+				tc.learn(l)
+				l.wipe()
+				l.declare("db", time.Minute, nil).wantRefusal(reasonNotNew, "held a finished backup")
+
+				// The way out that the message names.
+				l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Prefix = "tenant/data-v2" })
+				l.reconcile()
+				l.declare("other", time.Minute, nil).wantDecision(whenEmpty)
+			})
+		}
+	}
+}
+
+// The BackupRepositoryConditional looks at the repository only while the store
+// does not answer. After that the BackupRepository is created again and knows
+// nothing.
+func TestEmpty_BackupSeenOnlyDuringAnOutage(t *testing.T) {
+	l, _ := startWalg(t, "outage")
+	l.reconcile()
+	l.s3.bucketErr = "Broken"
+	l.reconcile()
+	c := l.declare("db", time.Minute, func(brc *aretev1alpha1.BackupRepositoryConditional) {
+		brc.Spec.WhenDegraded = nil
+	})
+	c.decide()
+
+	old := l.get()
+	if err := l.r.Delete(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	again := newRepository(l.name)
+	again.Spec = old.Spec
+	l.create(again)
+	l.s3.bucketErr = ""
+	l.s3.deleteAll()
+	if br := l.reconcile(); br.Status.ObservedBackupLocation != "" || deriveBRState(br) != brStateEmpty {
+		t.Fatal("the test does not reach the state it is about")
+	}
+	c.wantRefusal(reasonNotNew, "held a finished backup")
+}
+
+// None of this says that the repository held a backup.
+func TestEmpty_NoSignOfABackup(t *testing.T) {
+	// wal-g backup-list succeeds in a repository without a backup.
+	t.Run("metadata validated while it was empty", func(t *testing.T) {
+		l, _ := startWalg(t, "new")
+		l.s3.deleteAll()
+		l.reconcile()
+		l.finish(labelLevelE2, 0, "No backups found")
+		if br := l.reconcile(); br.Status.VerifiedLastSuccessfulValidationAt == nil {
+			t.Fatal("the test does not reach the state it is about")
+		}
+		l.reconcile()
+		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
+	})
+
+	t.Run("only WAL is archived, and then deleted", func(t *testing.T) {
+		l, w := startWalg(t, "new")
+		l.s3.deleteAll()
+		w.wal(1, 1, 3, time.Now())
+		l.reconcile()
+		l.wipe()
+		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
+	})
+
+	// The time of the old last backup stays in the status until then.
+	t.Run("moved to a new location that is not reachable at first", func(t *testing.T) {
+		l := startLifecycle(t, newRepository("new"))
+		l.reconcile()
+		l.s3.bucketErr = "Broken"
+		l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Prefix = "tenant/data-v2" })
+		for range 2 {
+			if br := l.reconcile(); br.Status.ClaimedLastSuccessfulBackup == nil {
+				t.Fatal("the test does not reach the state it is about")
+			}
+		}
+		l.s3.bucketErr = ""
+		l.reconcile()
+		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
+	})
+}
+
 // Some clients create folders as empty objects. They are not content, neither
 // now nor as deleted versions.
 func TestEmpty_FolderObjects(t *testing.T) {
@@ -482,8 +688,8 @@ func TestEmpty_FolderObjects(t *testing.T) {
 	t.Run("present", func(t *testing.T) {
 		l := startEmpty(t, "folders")
 		folders(l)
-		if br := l.reconcile(); br.Status.ObservedInventory.ObjectCount != 0 || br.Status.ClaimedLastSuccessfulBackup != nil {
-			t.Errorf("%d objects, last backup %v", br.Status.ObservedInventory.ObjectCount, br.Status.ClaimedLastSuccessfulBackup)
+		if br := l.reconcile(); br.Status.ObservedInventory.ObjectCount != 0 || br.Status.ObservedBackupLocation != "" {
+			t.Errorf("%d objects, backup seen in %q", br.Status.ObservedInventory.ObjectCount, br.Status.ObservedBackupLocation)
 		}
 		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
 	})

@@ -36,8 +36,8 @@ import (
 // backups exist, so "empty" has to pass two gates:
 //
 //   - emptyRefusedByStatus: the status of the BackupRepository is a current
-//     observation of the repository the spec points at, and nothing says that
-//     it held a backup before.
+//     observation of the repository the spec points at, and arete never knew of
+//     a backup there (recordKnownBackup).
 //   - confirmEmpty: the store itself, asked right before the manifest is
 //     applied, holds nothing, and both objects are still the ones the decision
 //     was derived from.
@@ -68,17 +68,27 @@ func notNew(format string, args ...any) *refusal {
 			". Restore its content, or point the BackupRepository at an unused prefix to start from scratch"}
 }
 
-// backupSeen reports whether the status describes a repository in which arete
-// saw a finished backup.
+// recordKnownBackup notes in status.observedBackupLocation that the repository
+// holds or held a backup, if the probe listed one or anything in the status
+// says so. It runs twice in a reconcile: before the probe, which may find that
+// the backup is gone and overwrite the claims, and once the results of the
+// probe and of the validators are recorded.
 //
-// The time of the last backup alone does not say that: after a change of the
-// location it still is the one of the old location until the new one was read.
-// BackupCurrent is True or False only for an answer the store gave, and so is
-// the reason that the backup is dated in the future.
-func backupSeen(br *aretev1alpha1.BackupRepository) bool {
-	current := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionBackupCurrent)
-	return br.Status.ObservedLocation != "" && br.Status.ClaimedLastSuccessfulBackup != nil && current != nil &&
-		(current.Status != metav1.ConditionUnknown || current.Reason == aretev1alpha1.ReasonBackupTimeInFuture)
+// The status must describe the location in the spec, except for the time of the
+// last backup: that is still the one of the previous location until the new one
+// was read, and detectedFormat is empty for as long (see discardLocation).
+//
+// A successful E2 is no sign of a backup. wal-g backup-list also succeeds in a
+// repository without one, and restic reports its snapshot as
+// claimedLatestBackup.
+func recordKnownBackup(br *aretev1alpha1.BackupRepository, listed bool) {
+	st := &br.Status
+	if listed || st.ClaimedLatestBackup != nil ||
+		st.ClaimedLastSuccessfulBackup != nil && st.DetectedFormat != "" ||
+		st.VerifiedLastSuccessfulSampledRetrievalAt != nil ||
+		st.VerifiedLastSuccessfulFullRetrievalAt != nil {
+		st.ObservedBackupLocation = repositoryLocation(br.Spec)
+	}
 }
 
 // outdatedStatus returns a refusal if the status of the BackupRepository
@@ -128,13 +138,14 @@ func emptyRefusedByStatus(
 
 	switch seen := brc.Status.ObservedBackupLocation; {
 	case seen == st.ObservedLocation:
-		return notNew("it held a finished backup when this object looked at it earlier")
+		known := ""
+		if st.ClaimedLatestBackup != nil {
+			known = ", the last one known is from " + stamp(st.ClaimedLatestBackup.CreatedAt.Time)
+		}
+		return notNew("it held a finished backup or validated data earlier%s", known)
 	case seen == "" && brc.Status.Decided == slotHealthy:
 		// Decided by a version that did not record the location.
 		return notNew("this object applied %s before, so it held a finished backup", slotHealthy)
-	case st.ClaimedLatestBackup != nil:
-		return notNew("BackupRepository %q recorded a backup from %s in it",
-			br.Name, stamp(st.ClaimedLatestBackup.CreatedAt.Time))
 	}
 	return nil
 }
