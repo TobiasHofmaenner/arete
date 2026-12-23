@@ -80,10 +80,14 @@ const (
 	waitStartFailed = "StartFailed"
 	// waitCredentialsUnavailable: the credentials Secret cannot be used.
 	waitCredentialsUnavailable = "CredentialsUnavailable"
+	// waitStoreUnreachable: the probe could not reach the store, so a
+	// validator could not either.
+	waitStoreUnreachable = "S3Unreachable"
 )
 
 var allWaitReasons = []string{
 	waitLimitReached, waitRepositoryBusy, waitListingPending, waitStartFailed, waitCredentialsUnavailable,
+	waitStoreUnreachable,
 }
 
 // validationWait describes a validation that is due and has not started.

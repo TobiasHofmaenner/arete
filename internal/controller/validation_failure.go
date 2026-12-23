@@ -25,6 +25,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -235,10 +236,20 @@ type failedJob struct {
 	why noAnswer
 }
 
+// resticLockFailed is the exit code of restic when another process holds a
+// lock on the repository.
+const resticLockFailed = 11
+
 // explainFailedJob reads from a failed Job and its pod whether the validator
 // rejected the repository or gave no answer. pod is nil when it is gone.
 // previous is the level's condition before this reconcile.
-func explainFailedJob(job *batchv1.Job, pod *corev1.Pod, previous *metav1.Condition) failedJob {
+//
+// Both validators exit with 1 for a damaged repository and for a store that
+// does not answer, so an exit code without a meaning of its own is a
+// rejection. See explainRejection for what arete checks itself.
+func explainFailedJob(
+	format aretev1alpha1.BackupFormat, job *batchv1.Job, pod *corev1.Pod, previous *metav1.Condition,
+) failedJob {
 	started := func(reason, message string) failedJob {
 		return failedJob{started: true, why: noAnswer{reason, message}}
 	}
@@ -285,8 +296,32 @@ func explainFailedJob(job *batchv1.Job, pod *corev1.Pod, previous *metav1.Condit
 	case ended.ExitCode == 137 || ended.ExitCode == 143:
 		return started(aretev1alpha1.ReasonValidationInterrupted, fmt.Sprintf(
 			"the validator was killed by a signal (exit code %d) before it finished", ended.ExitCode))
+	case ended.ExitCode == resticLockFailed && format == aretev1alpha1.BackupFormatRestic:
+		return started(aretev1alpha1.ReasonRepositoryLocked, fmt.Sprintf(
+			"restic could not lock the repository, because another process held a lock until restic gave up "+
+				"(exit code %d)", ended.ExitCode))
 	}
 	return failedJob{rejected: true, started: true}
+}
+
+// explainRejection replaces the rejection in out by "no answer" when what
+// arete itself sees of the store explains why the validator failed. reachable
+// is the result of the probe made in this reconcile; br still has the
+// conditions of the one before, which was made while the validator ran.
+func (r *BackupRepositoryReconciler) explainRejection(
+	br *aretev1alpha1.BackupRepository, reachable bool, l validationLevel, out *levelOutcome,
+) {
+	if out.completedResult == nil || out.completedResult.Status != metav1.ConditionFalse {
+		return
+	}
+	previous := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionReachable)
+	wasUnreachable := previous != nil && previous.Status == metav1.ConditionFalse &&
+		previous.Reason != aretev1alpha1.ReasonCredentialsUnavailable // then arete did not even ask
+	if !reachable || wasUnreachable {
+		out.completedResult = condUnknown(aretev1alpha1.ReasonS3Unreachable,
+			"arete could not reach the store either when the validator failed, so this says nothing about the "+
+				"repository; "+out.completedResult.Message+"; "+l.proven())
+	}
 }
 
 // memoryLimit describes the memory limit of a Job's validator.

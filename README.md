@@ -75,7 +75,7 @@ For each validation level there are two times: when the last run finished, whate
 `MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
 
 - **True**: a validator proved the repository good, and that proof has not expired.
-- **False**: a validator ran and rejected the repository. This stays until a later run accepts it. A later run that gives no answer is noted in the message; it does not replace the verdict.
+- **False**: a validator ran to its end and failed, and arete's own probe could reach the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
 - **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
 
 | Reason (Unknown) | Meaning |
@@ -88,7 +88,11 @@ For each validation level there are two times: when the last run finished, whate
 | `ValidatorPodMissing` | The Job exists but has no pod (quota, admission, missing service account) |
 | `ValidatorPodUnschedulable`, `ValidatorImagePullFailed`, `ValidatorConfigError`, `ValidatorVolumeUnavailable`, `ValidatorPodNotStarted` | The pod exists but the validator did not start |
 | `ValidationDeadlineExceeded`, `ValidatorOutOfMemory`, `ValidationInterrupted` | The validator was stopped before it could answer |
+| `RepositoryLocked` | restic gave up because another process held a lock on the repository (exit code 11) |
+| `S3Unreachable` | The validator failed while arete's own probe could not reach the store either |
 | `ValidationPending` | A new run is in progress after an attempt without an answer |
+
+**What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, and when a probe during or right after the run could not reach the store. Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
 
 A refused Job is reported at once. A pod gets ten minutes to start before the condition changes, so a short wait for a node or an image does not show. The same applies to a pod that replaces an evicted one.
 
@@ -342,12 +346,13 @@ E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owne
 | `ListingPending` | A sampled retrieval of a wal-g repository needs a [full listing](#full-listings), and other repositories are listed first or the last attempt failed |
 | `StartFailed` | The Job could not be created. The level's condition says why |
 | `CredentialsUnavailable` | The credentials Secret is missing or incomplete |
+| `S3Unreachable` | The probe could not reach the store, so a validator could not either |
 
-The alert `AreteValidationWaiting` fires when a run has waited for its turn for two hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` and `CredentialsUnavailable` are reported by `AreteValidationWithoutResult` and `AreteRepositoryUnreachable`.
+The alert `AreteValidationWaiting` fires when a run has waited for its turn for two hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` is reported by `AreteValidationWithoutResult`, `CredentialsUnavailable` and `S3Unreachable` by `AreteRepositoryUnreachable`.
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 
-**Runs without an answer.** A validator that is killed for its memory use, or stopped at the deadline of its Job (30 minutes, one hour for E4), has not judged the repository, so the condition becomes `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), or cannot lock the repository has not judged it, so the condition becomes `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
 

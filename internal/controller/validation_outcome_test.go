@@ -1,0 +1,137 @@
+/*
+Copyright 2026 Tobias Hofmaenner.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
+	aretemetrics "github.com/TobiasHofmaenner/arete/internal/metrics"
+)
+
+// The tests in this file follow the result of a validation Job through whole
+// reconciles.
+
+// neverValidated is a repository with E2 only, on which no validation has run.
+func neverValidated(name string) *aretev1alpha1.BackupRepository {
+	br := e2Only(name, time.Now())
+	br.Status = aretev1alpha1.BackupRepositoryStatus{}
+	return br
+}
+
+// runs returns how many finished runs of a level were counted with a result.
+func (l *lifecycle) runs(level, result string) int {
+	l.t.Helper()
+	n := 0
+	for _, labels := range seriesFor(l.t, aretemetrics.ValidationRunsTotal, l.name) {
+		if labels["level"] == level && labels["result"] == result {
+			n++
+		}
+	}
+	return n
+}
+
+func TestReconcile_LockedRepositoryIsNotRejected(t *testing.T) {
+	l := startLifecycle(t, neverValidated("locked"))
+	l.reconcile()
+	l.finish(labelLevelE2, 11, "unable to create lock in backend: repository is already locked by PID 7 on backup-host")
+	br := l.reconcile()
+	wantCond(t, find(br, aretev1alpha1.ConditionMetadataValid), metav1.ConditionUnknown, aretev1alpha1.ReasonRepositoryLocked)
+	if l.runs(labelLevelE2, runIncomplete) != 1 || l.runs(labelLevelE2, runRejected) != 0 {
+		t.Error("a run without an answer was not counted as incomplete")
+	}
+}
+
+// A validator that cannot reach the store exits with the same code as one
+// that finds the repository damaged. What arete's own probe saw decides.
+func TestReconcile_FailureWhileTheStoreWasUnreachable(t *testing.T) {
+	const down = "ServiceUnavailable"
+	failed := "Fatal: unable to open repository: Stat: 503 Service Unavailable"
+
+	cases := map[string]struct {
+		during func(l *lifecycle) // while the validator runs
+		after  string             // the store's answer when the result is read
+		status metav1.ConditionStatus
+		reason string
+	}{
+		"unreachable when the result is read": {after: down,
+			status: metav1.ConditionUnknown, reason: aretev1alpha1.ReasonS3Unreachable},
+		"unreachable at a probe during the run": {
+			during: func(l *lifecycle) { l.s3.bucketErr = down; l.reconcile() },
+			status: metav1.ConditionUnknown, reason: aretev1alpha1.ReasonS3Unreachable},
+		"always reachable": {
+			status: metav1.ConditionFalse, reason: aretev1alpha1.ReasonMetadataValidationFailed},
+		"only arete's credentials were missing during the run": {
+			during: func(l *lifecycle) {
+				br := l.get()
+				setCond(br, aretev1alpha1.ConditionReachable, condFalse(aretev1alpha1.ReasonCredentialsUnavailable, "no Secret"))
+				if err := l.r.Status().Update(t.Context(), br); err != nil {
+					t.Fatal(err)
+				}
+			},
+			status: metav1.ConditionFalse, reason: aretev1alpha1.ReasonMetadataValidationFailed},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			l := startLifecycle(t, neverValidated("store-outage"))
+			l.reconcile()
+			if tc.during != nil {
+				tc.during(l)
+			}
+			l.s3.bucketErr = tc.after
+			l.finish(labelLevelE2, 1, failed)
+			br := l.reconcile()
+			wantCond(t, find(br, aretev1alpha1.ConditionMetadataValid), tc.status, tc.reason)
+			if br.Status.VerifiedLastValidationAt == nil {
+				t.Error("the run was not recorded")
+			}
+			want := runIncomplete
+			if tc.status == metav1.ConditionFalse {
+				want = runRejected
+			}
+			if l.runs(labelLevelE2, want) != 1 {
+				t.Errorf("the run was not counted as %s", want)
+			}
+		})
+	}
+}
+
+func TestReconcile_NoJobWhileTheStoreIsUnreachable(t *testing.T) {
+	l := startLifecycle(t, e2Only("no-store", time.Now().Add(-7*time.Hour)))
+	l.r.queue.waiting = map[string]queueTicket{l.name: {}} // it waited for a slot when the outage began
+	l.s3.bucketErr = "ServiceUnavailable"
+	l.reconcile()
+	if n := countJobs(t, l.r); n != 0 {
+		t.Errorf("%d Jobs were started that can only fail", n)
+	}
+	if series := waitingSeries(t, l.name, labelLevelE2); len(series) != 1 || series[waitStoreUnreachable] == 0 {
+		t.Errorf("the run is due and does not start, but the metric does not say why: %v", series)
+	}
+	if front := l.r.queue.front(1); len(front) != 0 {
+		t.Errorf("a repository that cannot start holds up the queue: %v", front)
+	}
+
+	l.s3.bucketErr = ""
+	l.reconcile()
+	l.job(labelLevelE2)
+	if series := waitingSeries(t, l.name, labelLevelE2); len(series) != 0 {
+		t.Errorf("the Job runs, but the metric says it waits: %v", series)
+	}
+}

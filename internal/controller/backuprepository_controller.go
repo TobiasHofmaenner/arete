@@ -302,7 +302,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	// Validation Jobs (E2 to E4).
-	e2, e3, e4 := r.runValidations(ctx, &br, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
+	e2, e3, e4 := r.runValidations(ctx, &br, probe, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
 
 	// Honor the force annotation in status once every forced level
 	// has produced a verified-after-force result. This is a strict
@@ -397,11 +397,14 @@ func (r *BackupRepositoryReconciler) writeStatus(
 //     a healthy repository as invalid. A level that is due while another
 //     runs starts on a later reconcile, in the order E2, E3, E4.
 //
+// p is the probe made in this reconcile. While it cannot reach the store no
+// Job is started, because its validator would fail for the same reason.
+//
 // list provides the full listing E3 of a wal-g repository draws its sample
 // from. force2 to force4 say which levels the force annotations ask for,
 // forceTS is the time in arete.io/force-revalidate.
 func (r *BackupRepositoryReconciler) runValidations(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, p probeResult, list listFunc,
 	forceTS time.Time, force2, force3, force4 bool,
 ) (e2 e2Outcome, e3 levelOutcome, e4 e4Outcome) {
 	log := logf.FromContext(ctx)
@@ -411,13 +414,21 @@ func (r *BackupRepositoryReconciler) runValidations(
 		log.Error(err, "list validation jobs")
 		busy = true
 	}
-	e2 = r.processE2(ctx, br, forceTS, force2, !busy)
-	free := !busy && !e2.jobActive && !e2.wait.queued()
+	free := !busy && p.Reachable
+	e2 = r.processE2(ctx, br, forceTS, force2, free)
+	free = free && !e2.jobActive && !e2.wait.queued()
 	e3 = r.processE3(ctx, br, list, forceTS, force3, free)
 	free = free && !e3.jobActive && !e3.wait.queued()
 	e4 = r.processE4(ctx, br, force4, free)
 	if !e2.wait.queued() && !e3.wait.queued() && !e4.wait.queued() {
 		r.queue.leave(br.Name)
+	}
+	outcomes := []*levelOutcome{&e2.levelOutcome, &e3, &e4.levelOutcome}
+	for i, l := range validationLevels(br) {
+		r.explainRejection(br, p.Reachable, l, outcomes[i])
+		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
+			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
+		}
 	}
 
 	if !busy && !e4.jobActive {
@@ -666,13 +677,24 @@ const (
 	runIncomplete = "incomplete" // stopped before it gave an answer
 )
 
-// recordValidationRun bumps the run counter + duration histogram for a
-// finished E2/E3/E4 Job.
-func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, job *batchv1.Job, result string) {
+// recordValidationRun bumps the run counter + duration histogram for the run
+// that finished, if one did. Call it once its result has been written to the
+// status: if that fails, the same Job is read again.
+func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, out levelOutcome) {
+	if out.completedResult == nil {
+		return
+	}
+	result := runIncomplete
+	switch out.completedResult.Status {
+	case metav1.ConditionTrue:
+		result = runSucceeded
+	case metav1.ConditionFalse:
+		result = runRejected
+	}
 	format := string(br.Spec.Format)
 	aretemetrics.ValidationRunsTotal.WithLabelValues(br.Name, format, level, result).Inc()
 
-	if job.Status.StartTime != nil {
+	if job := out.finishedJob; job != nil && job.Status.StartTime != nil {
 		duration := jobCompletionTime(job).Sub(job.Status.StartTime.Time).Seconds()
 		if duration > 0 {
 			aretemetrics.ValidationDurationSeconds.WithLabelValues(br.Name, format, level).Observe(duration)
@@ -698,12 +720,10 @@ type e4Outcome struct {
 // reconcile: whether a run is in progress (and if its validator does not
 // start, why), and the result of a run that finished. ingest reads the
 // output of a Job whose validator gave an answer.
-//
-// It returns the Job whose run was read, nil if there is none.
 func (r *BackupRepositoryReconciler) readJobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, l validationLevel, jobs []batchv1.Job,
 	out *levelOutcome, ingest func(job *batchv1.Job) *metav1.Condition,
-) *batchv1.Job {
+) {
 	if active := firstActiveJob(jobs); active != nil {
 		out.jobActive = true
 		r.inspectActiveJob(ctx, br, l, active, time.Now(), out)
@@ -711,28 +731,26 @@ func (r *BackupRepositoryReconciler) readJobs(
 
 	latest := pickLatestCompletedJob(jobs)
 	if latest == nil {
-		return nil
+		return
 	}
 	completedAt := jobCompletionTime(latest)
 	if l.lastRun != nil && !completedAt.After(l.lastRun.Time) {
-		return nil // already read
+		return // already read
 	}
 
-	result := runSucceeded
 	if !jobSucceeded(latest) {
 		pods, err := r.validatorPods(ctx, latest)
 		if err != nil {
 			// The Job is kept for ten minutes after it finished; ask again soon.
 			logf.FromContext(ctx).Error(err, "read failed validation job")
 			out.recheckAfter = time.Minute
-			return nil
+			return
 		}
-		failure := explainFailedJob(latest, newestOf(pods), apimeta.FindStatusCondition(br.Status.Conditions, l.condition))
+		failure := explainFailedJob(br.Spec.Format, latest, newestOf(pods),
+			apimeta.FindStatusCondition(br.Status.Conditions, l.condition))
 		switch {
 		case failure.rejected:
-			result = runRejected
 		case failure.started:
-			result = runIncomplete
 			out.completedResult = r.noAnswerCondition(ctx, br, l, failure.why)
 		default:
 			// Not a run: nothing was validated and nothing was read from the
@@ -740,15 +758,13 @@ func (r *BackupRepositoryReconciler) readJobs(
 			if failure.why.reason != "" && !out.jobActive {
 				out.notRun = r.noAnswerCondition(ctx, br, l, failure.why)
 			}
-			return nil
+			return
 		}
 	}
 	if out.completedResult == nil {
 		out.completedResult = ingest(latest)
 	}
-	out.completedAt = &completedAt
-	recordValidationRun(br, l.name, latest, result)
-	return latest
+	out.completedAt, out.finishedJob = &completedAt, latest
 }
 
 // processE2 inspects existing E2 Jobs for this BR, ingests results from
@@ -881,19 +897,19 @@ func (r *BackupRepositoryReconciler) processE4(
 	// recorded. Without this, a completed E4 from a force trigger that
 	// got its annotation pruned by Flux SSA between spawn and ingest
 	// would never make it into status.lastFullRetrieval.
-	finished := r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
+	r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
 		cond, stats := r.ingestE4Result(ctx, br, job)
 		out.stats = stats
 		return cond
 	})
-	if finished != nil {
+	if out.finishedJob != nil {
 		if out.stats == nil {
 			// The Job ended without a STATS line: killed at its deadline,
 			// evicted, or it crashed. Record that a run finished anyway.
 			// Without this the same Job would be read again on every
 			// reconcile, a scheduled E4 would restart at once, and a
 			// failed on-demand E4 would vanish from status.
-			out.stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(finished)}
+			out.stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(out.finishedJob)}
 		}
 		out.stats.CompletedAt = metav1.NewTime(*out.completedAt)
 	}
@@ -1168,15 +1184,19 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	})
 
 	var rejected []validationLevel
-	for _, l := range []struct {
-		level validationLevel
-		out   levelOutcome
-	}{{e2Level(br), e2.levelOutcome}, {e3Level(br), e3}, {e4Level(br), e4.levelOutcome}} {
-		if c := l.out.completedResult; c != nil && c.Status == metav1.ConditionFalse {
-			rejected = append(rejected, l.level)
+	outcomes := []levelOutcome{e2.levelOutcome, e3, e4.levelOutcome}
+	for i, l := range validationLevels(br) {
+		if c := outcomes[i].completedResult; c != nil && c.Status == metav1.ConditionFalse {
+			rejected = append(rejected, l)
 		}
 	}
-	return r.writeStatus(ctx, before, br, rejected)
+	if err := r.writeStatus(ctx, before, br, rejected); err != nil {
+		return err
+	}
+	for i, l := range validationLevels(br) {
+		recordValidationRun(br, l.name, outcomes[i])
+	}
+	return nil
 }
 
 // conditionInputs lets applyConditions decide which optional E1 sub-

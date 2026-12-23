@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -100,6 +101,7 @@ func TestExplainFailedJob(t *testing.T) {
 		job      *batchv1.Job
 		pod      *corev1.Pod
 		previous *metav1.Condition
+		format   aretev1alpha1.BackupFormat // restic when empty
 
 		rejected, started bool
 		reason, contains  string
@@ -108,6 +110,12 @@ func TestExplainFailedJob(t *testing.T) {
 			rejected: true, started: true},
 		{name: "the validator crashes while reading", job: jobFailedBecause(backoff), pod: exit(139, "Error"),
 			rejected: true, started: true},
+		{name: "restic: wrong password", job: jobFailedBecause(backoff), pod: exit(12, "Error"),
+			rejected: true, started: true},
+		{name: "restic: somebody else holds the lock", job: jobFailedBecause(backoff), pod: exit(11, "Error"),
+			started: true, reason: aretev1alpha1.ReasonRepositoryLocked, contains: "exit code 11"},
+		{name: "wal-g gives 11 no meaning", job: jobFailedBecause(backoff), pod: exit(11, "Error"),
+			format: aretev1alpha1.BackupFormatWalg, rejected: true, started: true},
 		{name: "out of memory", job: jobFailedBecause(backoff), pod: exit(137, "OOMKilled"),
 			started: true, reason: aretev1alpha1.ReasonValidatorOutOfMemory},
 		{name: "killed by a signal", job: jobFailedBecause(backoff), pod: exit(137, "Error"),
@@ -131,7 +139,7 @@ func TestExplainFailedJob(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := explainFailedJob(tc.job, tc.pod, tc.previous)
+			got := explainFailedJob(cmp.Or(tc.format, aretev1alpha1.BackupFormatRestic), tc.job, tc.pod, tc.previous)
 			if got.rejected != tc.rejected || got.started != tc.started || got.why.reason != tc.reason {
 				t.Fatalf("got %+v", got)
 			}

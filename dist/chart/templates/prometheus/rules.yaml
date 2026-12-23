@@ -97,9 +97,9 @@ spec:
           equivalent) likely stopped writing. arete only observes;
           fix the producer.
 
-    # The three alerts below mean that a validator ran and rejected the
-    # repository. A validator that could not run is reported by
-    # AreteValidationWithoutResult instead.
+    # The three alerts below mean that a validator ran to its end and failed
+    # while arete itself could reach the store. A validator that could not run
+    # is reported by AreteValidationWithoutResult instead.
     #
     # E2 metadata validation failure — sentinel parsing or backup-list
     # broke. Often a producer/consumer version skew.
@@ -223,10 +223,10 @@ spec:
     # the same two hours are part of the allowance behind
     # AreteValidationStopped (acceptedWait in the code; keep them in step).
     #
-    # The two reasons left out have their own alerts: StartFailed makes the
+    # The three reasons left out have their own alerts: StartFailed makes the
     # condition Unknown or keeps it False (AreteValidationWithoutResult and
-    # the alerts per level), CredentialsUnavailable makes the repository
-    # unreachable (AreteRepositoryUnreachable).
+    # the alerts per level), CredentialsUnavailable and S3Unreachable make the
+    # repository unreachable (AreteRepositoryUnreachable).
     #
     # The metric is the time the run became due, not a duration, so the alert
     # also fires while the controller hangs.

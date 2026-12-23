@@ -476,6 +476,13 @@ const (
 	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
 	ReasonValidationInterrupted      = "ValidationInterrupted"
 
+	// ReasonRepositoryLocked: the validator could not lock the repository,
+	// because another process held a lock for too long (restic only).
+	//
+	// A validator that failed while arete could not reach the store either
+	// reports ReasonS3Unreachable.
+	ReasonRepositoryLocked = "RepositoryLocked"
+
 	// ReasonValidationPending: an earlier attempt gave no answer and a new
 	// run is in progress.
 	ReasonValidationPending = "ValidationPending"

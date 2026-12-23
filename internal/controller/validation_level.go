@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -148,6 +149,7 @@ type levelOutcome struct {
 	// was stopped before it could give an answer.
 	completedResult *metav1.Condition
 	completedAt     *time.Time
+	finishedJob     *batchv1.Job // the Job of that run
 
 	// notRun says why a wanted run could not start; nil if it did, if none is
 	// wanted, or if it only waits for its turn. Always Unknown.

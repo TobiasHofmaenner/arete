@@ -117,8 +117,14 @@ of the GitHub release.
   has expired, and is critical. It only watched E2 for a success within 24 hours,
   and was silent when there had been none since the last restart.
 - `False` on `MetadataValid`, `SampledIntegrityValid` and
-  `FullRetrievalCompleted` always means that the validator ran and rejected the
-  repository.
+  `FullRetrievalCompleted` always means that the validator ran to its end and
+  failed. wal-g and restic use the same exit code for a damaged repository and
+  for an error on the way to it. arete reports `Unknown` where it can tell them
+  apart: `RepositoryLocked` when restic could not lock the repository (exit code
+  11), `S3Unreachable` when a probe during or right after the run could not reach
+  the store. Both were reported as `False`.
+- No validation Job is started while the probe cannot reach the store. The run
+  waits with the reason `S3Unreachable`.
 - When the spec points at another repository, the results of the old one are
   dropped and validation starts again. The upgrade keeps the results, unless the
   spec was changed while no controller was running.
