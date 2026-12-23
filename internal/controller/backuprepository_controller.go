@@ -43,6 +43,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 	aretemetrics "github.com/TobiasHofmaenner/arete/internal/metrics"
@@ -96,55 +97,14 @@ type BackupRepositoryReconciler struct {
 	// of every BR. Keyed by NamespacedName, value is time.Time.
 	credsTransient sync.Map
 
-	// inventories records, per BR name, when the full inventory listing was
-	// last attempted (value: inventoryRecord). In memory only: after a
-	// restart every repository is listed once on its first probe.
-	inventories sync.Map
-}
+	// listings lets one repository at a time be listed in full.
+	listings listingQueue
 
-// inventoryRecord is the outcome of the last inventory attempt for a BR.
-type inventoryRecord struct {
-	at         time.Time
-	ok         bool
-	generation int64
-}
-
-// inventoryRetryInterval is how long arete waits before listing again after
-// a failed inventory, unless the regular interval is shorter.
-const inventoryRetryInterval = time.Hour
-
-// inventoryDue reports whether this reconcile should include the full
-// inventory listing of the repository.
-//
-// The listing is the expensive part of a probe, and nothing that decides
-// reachability or backup freshness depends on it. Running it on every probe
-// (every ten minutes, and again on every validation-Job event) kept the
-// store busy listing, to the point where listings timed out and one
-// reconcile worker could not keep up with 27 repositories. It runs:
-//   - on the first probe after a start or after the spec changed (a new
-//     location must not keep the old location's numbers),
-//   - then once per metadataValidationInterval,
-//   - and after a failure, again after inventoryRetryInterval.
-func (r *BackupRepositoryReconciler) inventoryDue(br *aretev1alpha1.BackupRepository, now time.Time) bool {
-	v, ok := r.inventories.Load(br.Name)
-	if !ok {
-		return true
-	}
-	rec := v.(inventoryRecord)
-	if rec.generation != br.Generation {
-		return true
-	}
-	interval := br.Spec.MetadataValidationInterval.Duration
-	if !rec.ok && inventoryRetryInterval < interval {
-		interval = inventoryRetryInterval
-	}
-	return now.Sub(rec.at) >= interval
-}
-
-// recordInventory notes that an inventory listing was attempted at the
-// given time and whether it succeeded.
-func (r *BackupRepositoryReconciler) recordInventory(br *aretev1alpha1.BackupRepository, at time.Time, ok bool) {
-	r.inventories.Store(br.Name, inventoryRecord{at: at, ok: ok, generation: br.Generation})
+	// lastListings records, per BR name, how the latest full listing ended
+	// (value: lastListing), so that a failed one is not repeated on every
+	// probe. In memory only: after a restart it is tried again. When a
+	// successful one was made is in status.observedInventory.
+	lastListings sync.Map
 }
 
 // +kubebuilder:rbac:groups=arete.arete.io,resources=backuprepositories,verbs=get;list;watch;create;update;patch;delete
@@ -159,13 +119,23 @@ func (r *BackupRepositoryReconciler) recordInventory(br *aretev1alpha1.BackupRep
 func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// A repository that does not end this reconcile waiting for a full listing
+	// ends its turn or gives up its place in the line. One that was deleted,
+	// became unreachable or is no longer due can therefore not block others.
+	waiting := false
+	defer func() {
+		if !waiting {
+			r.listings.leave(req.Name)
+		}
+	}()
+
 	var br aretev1alpha1.BackupRepository
 	if err := r.Get(ctx, req.NamespacedName, &br); err != nil {
 		if apierrors.IsNotFound(err) {
 			// BR deleted: drop in-memory state and its metric series, so a
 			// deleted repository does not keep reporting its last values.
 			r.credsTransient.Delete(req.NamespacedName)
-			r.inventories.Delete(req.Name)
+			r.lastListings.Delete(req.Name)
 			aretemetrics.DeleteRepository(req.Name)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -232,13 +202,27 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		e4ForceNeeded = !alreadyPostForce
 	}
 
-	// E1 probe (in-process). The full inventory listing runs on its own
-	// schedule, see inventoryDue.
-	now := time.Now()
-	withInventory := r.inventoryDue(&br, now)
-	probe := probeRepository(ctx, br.Spec, creds, withInventory)
-	if withInventory && probe.Reachable {
-		r.recordInventory(&br, now, probe.Inventory != nil)
+	// E1 probe (in-process).
+	probe := probeRepository(ctx, br.Spec, creds)
+
+	// Full listing: made when the inventory is due or when E3 needs a sample,
+	// and at most once per reconcile.
+	known := currentInventory(&br)
+	probe.InventoryObsolete = known == nil
+	due := r.inventoryDue(&br, known, time.Now())
+	list := sync.OnceValues(func() (*fullListing, error) {
+		l, err := r.listRepository(ctx, &br, creds, known, due, &probe, forceTS)
+		waiting = errors.Is(err, errListingQueued)
+		// A listing made for E3 must not announce an empty repository ahead
+		// of the inventory's own schedule: "no objects" decides whether
+		// something is initialised instead of restored.
+		if err == nil && (due || l.inventory.ObjectCount > 0) {
+			probe.Inventory = l.inventory
+		}
+		return l, err
+	})
+	if due && probe.Reachable {
+		_, _ = list() // listRepository logs what went wrong
 	}
 
 	// Validation Jobs (E2 to E4). Two rules:
@@ -258,7 +242,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		busy = true
 	}
 	e2 := r.processE2(ctx, &br, forceTS, e2ForceNeeded, !busy)
-	e3 := r.processE3(ctx, &br, creds, forceTS, e3ForceNeeded, !busy && !e2.jobActive)
+	e3 := r.processE3(ctx, &br, list, forceTS, e3ForceNeeded, !busy && !e2.jobActive)
 	e4 := r.processE4(ctx, &br, e4ForceNeeded, !busy && !e2.jobActive && !e3.jobActive)
 
 	// Honor the force annotation in status once every forced level
@@ -451,12 +435,21 @@ func publishMetrics(br *aretev1alpha1.BackupRepository) {
 		aretemetrics.E4BytesTransferred.WithLabelValues(br.Name, format).Set(float64(e4.BytesTransferred))
 	}
 
+	var listedAt float64 // 0: never, or not known
 	if inv := br.Status.ObservedInventory; inv != nil {
 		aretemetrics.InventoryObjects.WithLabelValues(br.Name, format).Set(float64(inv.ObjectCount))
 		if v, ok := inv.TotalBytes.AsInt64(); ok {
 			aretemetrics.InventoryBytes.WithLabelValues(br.Name, format).Set(float64(v))
 		}
+		if inv.ObservedAt != nil {
+			listedAt = float64(inv.ObservedAt.Unix())
+		}
+	} else {
+		// The numbers of a previous location must not stay as series.
+		aretemetrics.InventoryObjects.DeleteLabelValues(br.Name, format)
+		aretemetrics.InventoryBytes.DeleteLabelValues(br.Name, format)
 	}
+	aretemetrics.InventoryTimestamp.WithLabelValues(br.Name, format).Set(listedAt)
 
 	for _, c := range br.Status.Conditions {
 		var v float64
@@ -600,7 +593,7 @@ func (r *BackupRepositoryReconciler) processE2(
 // SampledIntegrityValid condition stays absent or stale-True from the
 // previous run.
 func (r *BackupRepositoryReconciler) processE3(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 	forceTS time.Time, force, allowSpawn bool,
 ) e3Outcome {
 	log := logf.FromContext(ctx)
@@ -633,9 +626,13 @@ func (r *BackupRepositoryReconciler) processE3(
 	lastE3 := latestCompletion(br.Status.VerifiedLastSampledRetrievalAt, jobs)
 	force = force && !levelVerifiedAfter(lastE3, forceTS)
 	if allowSpawn && !out.jobActive && (force || shouldSpawnE3(br, lastE3, time.Now())) {
-		if _, err := r.spawnE3Job(ctx, br, creds); err != nil {
+		_, err := r.spawnE3Job(ctx, br, list)
+		switch {
+		case errors.Is(err, errListingQueued), errors.Is(err, errListingHeldBack):
+			log.Info("E3 is due but cannot draw its sample yet", "reason", err.Error())
+		case err != nil:
 			log.Error(err, "spawn e3 job")
-		} else {
+		default:
 			out.jobActive = true
 			log.Info("spawned E3 job", "format", br.Spec.Format, "force", force)
 		}
@@ -889,8 +886,10 @@ func (r *BackupRepositoryReconciler) recordCredentialsFailure(
 ) (ctrl.Result, error) {
 	patch := client.MergeFrom(br.DeepCopy())
 	now := metav1.Now()
+	br.Status.ObservedInventory = currentInventory(br)
 	br.Status.LastProbedAt = &now
 	br.Status.ObservedGeneration = br.Generation
+	br.Status.ObservedLocation = repositoryLocation(br.Spec)
 
 	r.applyConditions(br, conditionInputs{
 		reachable:              condFalse(aretev1alpha1.ReasonCredentialsUnavailable, credErr.Error()),
@@ -935,6 +934,7 @@ func (r *BackupRepositoryReconciler) applyStatus(
 
 	br.Status.LastProbedAt = &now
 	br.Status.ObservedGeneration = br.Generation
+	br.Status.ObservedLocation = repositoryLocation(br.Spec)
 	if honoredForceAt != nil {
 		br.Status.LastForceRevalidatedAt = honoredForceAt
 	}
@@ -1215,7 +1215,7 @@ func applyProbeToStatus(st *aretev1alpha1.BackupRepositoryStatus, p probeResult)
 			st.ClaimedLatestBackup = p.LatestBackup
 		}
 	}
-	if p.Inventory != nil {
+	if p.Inventory != nil || p.InventoryObsolete {
 		st.ObservedInventory = p.Inventory
 	}
 }
@@ -1433,8 +1433,11 @@ func (r *BackupRepositoryReconciler) mapSecretToRepositories(
 //     otherwise produce.
 //   - Owns()   — Job state changes (created/scheduled/complete/deleted).
 //   - Watches()— Secret create/update/delete via mapSecretToRepositories.
+//   - Channel: a repository whose turn for the full listing has come.
 //   - Periodic — Result{RequeueAfter: probeInterval} from each Reconcile.
 func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Room for one wake-up per worker, since every reconcile can send one.
+	r.listings.wake = make(chan event.GenericEvent, maxConcurrentRepositories)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aretev1alpha1.BackupRepository{},
 			builder.WithPredicates(predicate.Or(
@@ -1446,15 +1449,16 @@ func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.mapSecretToRepositories),
 		).
+		WatchesRawSource(source.Channel(r.listings.wake, &handler.EnqueueRequestForObject{})).
 		Named("backuprepository").
 		WithOptions(repositoryControllerOptions()).
 		Complete(r)
 }
 
 // maxConcurrentRepositories is how many repositories are reconciled at the
-// same time. A reconcile includes the S3 probe, which takes from seconds to
-// minutes (a wal-g repository with 100,000 objects is listed in full), so a
-// single worker cannot keep up with a few dozen repositories.
+// same time. A reconcile includes the S3 probe, and for one repository at a
+// time (see listingQueue) a full listing that can take minutes, so a single
+// worker cannot keep up with a few dozen repositories.
 const maxConcurrentRepositories = 4
 
 // repositoryControllerOptions returns the queue and worker settings of the

@@ -307,6 +307,10 @@ type InventoryStatus struct {
 	// newestObject is the LastModified of the latest object.
 	// +optional
 	NewestObject *metav1.Time `json:"newestObject,omitempty"`
+
+	// observedAt is when the listing behind these numbers finished.
+	// +optional
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
 // GrowthStatus tracks repository growth over a sliding window. Populated
@@ -467,9 +471,17 @@ type BackupRepositoryStatus struct {
 	// +optional
 	DetectedVersion string `json:"detectedVersion,omitempty"`
 
-	// observedInventory is arete's direct measurement of repository contents
-	// (from S3 LIST). Recomputed at metadataValidationInterval cadence
-	// (cheaper than per-probe). Stays nil until 3-inventory ships.
+	// observedLocation identifies the repository this status describes: the
+	// format, endpoint, bucket and prefix, in a normalised form. When the spec
+	// points somewhere else, the inventory of the old location is removed.
+	// +optional
+	ObservedLocation string `json:"observedLocation,omitempty"`
+
+	// observedInventory is arete's direct measurement of repository contents,
+	// from a full listing. Recomputed once per metadataValidationInterval, at
+	// a point in the interval that is fixed for each repository. One
+	// repository is listed at a time, so the first inventory of a repository
+	// that holds objects can be absent for a while.
 	// +optional
 	ObservedInventory *InventoryStatus `json:"observedInventory,omitempty"`
 

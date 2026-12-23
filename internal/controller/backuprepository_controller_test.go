@@ -18,13 +18,20 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
@@ -93,6 +100,76 @@ var _ = Describe("BackupRepository Controller", func() {
 			br := valid("validation-http")
 			br.Spec.S3.Endpoint = "http://s3.example.com"
 			Expect(k8sClient.Create(ctx, br)).NotTo(Succeed())
+		})
+	})
+
+	Context("When many repositories are due for a full listing", func() {
+		It("lists them one at a time and serves all of them without waiting for the next probe", func() {
+			const repositories = 6
+			f := newFakeS3TLS(GinkgoTB())
+			for i := range repositories {
+				f.put(fmt.Sprintf("tenant/busy-%d/snapshots/aaa", i), "x", time.Now())
+			}
+			var running, walks atomic.Int32
+			var overlap atomic.Bool
+			f.setOnWalk(func(*http.Request) {
+				if running.Add(1) > 1 {
+					overlap.Store(true)
+				}
+				time.Sleep(200 * time.Millisecond)
+				walks.Add(1)
+				running.Add(-1)
+			})
+
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:     k8sClient.Scheme(),
+				Metrics:    metricsserver.Options{BindAddress: "0"},
+				Controller: config.Controller{SkipNameValidation: new(true)},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect((&BackupRepositoryReconciler{
+				Client: mgr.GetClient(), Scheme: mgr.GetScheme(), ValidatorImages: ValidatorImages{Restic: "restic:test"},
+			}).SetupWithManager(mgr)).To(Succeed())
+			mgrCtx, stop := context.WithCancel(ctx)
+			stopped := make(chan error, 1)
+			go func() { stopped <- mgr.Start(mgrCtx) }()
+			DeferCleanup(func() {
+				stop()
+				Eventually(stopped, "30s").Should(Receive(BeNil()))
+			})
+
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "busy-creds", Namespace: "default"},
+				StringData: map[string]string{"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s"},
+			}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(k8sClient.Delete, secret)
+			for i := range repositories {
+				br := &aretev1alpha1.BackupRepository{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("busy-%d", i)}}
+				br.Spec = f.spec("tenant/"+br.Name, aretev1alpha1.BackupFormatRestic)
+				br.Spec.S3.CredentialsSecret = aretev1alpha1.SecretReference{Name: secret.Name, Namespace: secret.Namespace}
+				br.Spec.ProbeInterval.Duration = time.Hour // no help from the periodic probe
+				br.Spec.MetadataValidationInterval.Duration = 6 * time.Hour
+				br.Spec.MaxBackupLag.Duration = 25 * time.Hour
+				Expect(k8sClient.Create(ctx, br)).To(Succeed())
+				DeferCleanup(k8sClient.Delete, br)
+			}
+
+			Eventually(func(g Gomega) {
+				var list aretev1alpha1.BackupRepositoryList
+				g.Expect(k8sClient.List(ctx, &list)).To(Succeed())
+				listed := 0
+				for _, br := range list.Items {
+					if inv := br.Status.ObservedInventory; inv != nil && inv.ObjectCount == 1 {
+						g.Expect(inv.ObservedAt).NotTo(BeNil())
+						g.Expect(br.Status.ObservedLocation).To(Equal(repositoryLocation(br.Spec)))
+						listed++
+					}
+				}
+				g.Expect(listed).To(Equal(repositories))
+			}, "30s", "200ms").Should(Succeed())
+			Expect(overlap.Load()).To(BeFalse(), "full listings overlapped")
+			Expect(walks.Load()).To(BeEquivalentTo(repositories), "a repository was listed more than once")
 		})
 	})
 

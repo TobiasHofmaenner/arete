@@ -661,9 +661,11 @@ spec:
                 type: object
               observedInventory:
                 description: |-
-                  observedInventory is arete's direct measurement of repository contents
-                  (from S3 LIST). Recomputed at metadataValidationInterval cadence
-                  (cheaper than per-probe). Stays nil until 3-inventory ships.
+                  observedInventory is arete's direct measurement of repository contents,
+                  from a full listing. Recomputed once per metadataValidationInterval, at
+                  a point in the interval that is fixed for each repository. One
+                  repository is listed at a time, so the first inventory of a repository
+                  that holds objects can be absent for a while.
                 properties:
                   newestObject:
                     description: newestObject is the LastModified of the latest object.
@@ -674,6 +676,11 @@ spec:
                       spec.s3.prefix.
                     format: int64
                     type: integer
+                  observedAt:
+                    description: observedAt is when the listing behind these numbers
+                      finished.
+                    format: date-time
+                    type: string
                   oldestObject:
                     description: oldestObject is the LastModified of the earliest
                       object.
@@ -690,6 +697,12 @@ spec:
                 - objectCount
                 - totalBytes
                 type: object
+              observedLocation:
+                description: |-
+                  observedLocation identifies the repository this status describes: the
+                  format, endpoint, bucket and prefix, in a normalised form. When the spec
+                  points somewhere else, the inventory of the old location is removed.
+                type: string
               verifiedLastSampledRetrievalAt:
                 description: |-
                   verifiedLastSampledRetrievalAt is when the most recent E3 sampled
