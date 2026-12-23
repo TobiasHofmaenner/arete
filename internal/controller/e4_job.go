@@ -237,11 +237,12 @@ const e4WorkDir = "/work"
 const e4VolumeFull = 28
 
 // e4CheckVolume replaces the exit code in $RC when the tool failed and less
-// than 64 MiB are free on the work volume. It has to run before anything is
-// deleted there. A write fails as soon as the rest is smaller than what is
-// written, so the volume does not have to be full to the last block.
-var e4CheckVolume = "FREE=$(df -Pk \"$W\" 2>/dev/null | awk 'NR==2 {print $4}'); " +
-	"if [ $RC -ne 0 ] && [ \"${FREE:-65536}\" -lt 65536 ]; then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
+// than 64 MiB and less than a tenth of the work volume are free. It has to run
+// before anything is deleted there. A write fails as soon as the rest is
+// smaller than what is written, so the volume does not have to be full to the
+// last block. On a small volume 64 MiB alone would say nothing.
+var e4CheckVolume = "if [ $RC -ne 0 ] && df -Pk \"$W\" 2>/dev/null | " +
+	"awk 'NR==2 && $4 < 65536 && $4 * 10 < $2 {full=1} END {exit !full}'; then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
 
 // e4Script returns the shell script an E4 Job runs. workDir is a parameter
 // so tests can run the script outside a pod.

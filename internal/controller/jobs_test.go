@@ -467,20 +467,23 @@ func TestE4Script_FullVolume(t *testing.T) {
 			"echo index > \"$RESTIC_CACHE_DIR/index\"",
 	}
 	const df = `#!/bin/sh
+[ -n "$FREE_AFTER" ] || exit 1
 free=$FREE_BEFORE
 for f in "$W_DIR/extract/PG_VERSION" "$W_DIR/cache/index"; do [ -e "$f" ] && free=$FREE_AFTER; done
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
-echo "/dev/x 1000000 1 $free 1% $W_DIR"
+echo "/dev/x $SIZE 1 $free 1% $W_DIR"
 `
 	cases := map[string]struct {
-		toolRC, freeAfter string
-		want              int
+		toolRC, size, freeAfter string // in KiB
+		want                    int
 	}{
-		"failed, full":            {"1", "0", e4VolumeFull},
-		"failed, almost full":     {"1", "65535", e4VolumeFull},
-		"failed, room left":       {"1", "65536", 1},
-		"failed, df says nothing": {"1", "", 1},
-		"succeeded, full":         {"0", "0", 0},
+		"failed, full":                       {"1", "1000000", "0", e4VolumeFull},
+		"failed, almost full":                {"1", "1000000", "65535", e4VolumeFull},
+		"failed, room left":                  {"1", "1000000", "65536", 1},
+		"failed, small volume, room left":    {"1", "60000", "6000", 1},
+		"failed, small volume, almost full":  {"1", "60000", "5999", e4VolumeFull},
+		"failed, how much is free not known": {"1", "1000000", "", 1},
+		"succeeded, full":                    {"0", "1000000", "0", 0},
 	}
 	for format, tool := range tools {
 		for name, tc := range cases {
@@ -501,7 +504,7 @@ echo "/dev/x 1000000 1 $free 1% $W_DIR"
 				}
 				cmd := exec.Command(sh, "-c", script)
 				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"),
-					"W_DIR="+work, "FREE_BEFORE=1000000", "FREE_AFTER="+tc.freeAfter)
+					"W_DIR="+work, "SIZE="+tc.size, "FREE_BEFORE="+tc.size, "FREE_AFTER="+tc.freeAfter)
 				out, _ := cmd.CombinedOutput()
 				if got := cmd.ProcessState.ExitCode(); got != tc.want {
 					t.Fatalf("exit code %d, want %d\n%s", got, tc.want, out)
