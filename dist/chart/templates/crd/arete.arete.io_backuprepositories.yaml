@@ -257,8 +257,9 @@ spec:
                   metadataValidationInterval is how often the E2 (format-aware metadata)
                   validation Job runs (wal-g backup-list, restic check). For wal-g it is
                   also how often the files of the newest base backup and the WAL behind it
-                  are checked (condition BackupComplete); a new base backup is checked on
-                  the next probe. Bounded to [1h, 24h].
+                  are checked (condition BackupComplete). A new base backup is checked on
+                  the next probe, and any result but "complete" is checked again earlier,
+                  with a growing pause. Bounded to [1h, 24h].
                 type: string
                 x-kubernetes-validations:
                 - message: metadataValidationInterval must be between 1h and 24h
@@ -591,6 +592,14 @@ spec:
                   has not read yet. Absent when there is none. If that Job disappears before
                   its result was read, FullRetrievalCompleted becomes Unknown with reason
                   ValidationResultLost.
+                format: date-time
+                type: string
+              lastCompletenessCheckAt:
+                description: |-
+                  lastCompletenessCheckAt is when arete last checked the newest base backup
+                  and the WAL behind it, whatever the outcome (wal-g only). The
+                  BackupComplete condition carries the outcome. A result that is True
+                  expires when no newer check has finished in time.
                 format: date-time
                 type: string
               lastForceRevalidatedAt:

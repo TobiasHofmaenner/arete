@@ -489,6 +489,7 @@ func discardLocation(br *aretev1alpha1.BackupRepository, note string, now time.T
 	st.FullRetrievalStartedAt = nil
 	st.ClaimedLatestBackup, st.DetectedFormat, st.DetectedVersion = nil, "", ""
 	st.ObservedInventory, st.ObservedGrowth, st.ObservedNewestWALSegment = nil, nil, nil
+	st.LastCompletenessCheckAt = nil
 
 	if br.Spec.FullRetrievalInterval == nil {
 		// Nobody asked for E4 at the new location, so it is not missing.

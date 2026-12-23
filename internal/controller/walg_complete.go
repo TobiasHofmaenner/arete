@@ -40,12 +40,15 @@ type walgCheck struct {
 	condition *metav1.Condition
 	// backup is the base backup the check was about.
 	backup string
-	// settled means nothing is expected to change until the next base
-	// backup. Any other outcome is checked again on every probe.
+	// settled means nothing is expected to change until the next base backup.
 	settled bool
-	// at is when the check ran. For a condition taken over from status it is
-	// when arete first saw it, because status does not say when it was checked.
-	at         time.Time
+	// awaitsWAL means the archive did not reach the end of the backup yet, so
+	// the next segment may change the result.
+	awaitsWAL bool
+	// at is when the check ran, zero if that is not known.
+	at time.Time
+	// since is when the checks began to give the result they still give.
+	since      time.Time
 	generation int64
 	location   string
 }
@@ -68,6 +71,7 @@ func (r *BackupRepositoryReconciler) probeWalg(
 	}
 	log := logf.FromContext(ctx)
 	last := r.lastWalgCheck(br, now)
+	br.Status.LastCompletenessCheckAt = last.checkedAt()
 	p.NewestWALSegment = br.Status.ObservedNewestWALSegment
 	p.BackupComplete = last.condition
 	if !p.Reachable || p.BackupStateErr != nil {
@@ -93,21 +97,25 @@ func (r *BackupRepositoryReconciler) probeWalg(
 	// listing as the check makes.
 	found := false
 	var listErr error
+	checkDue := last.due(br, p.LatestBackup.Name, forcedAt, now)
 	lookFrom := func(from walgSegment) {
 		var newest *archivedSegment
 		if newest, listErr = store.newestSegment(checkCtx, from); newest != nil {
 			p.NewestWALSegment = &aretev1alpha1.WALSegmentStatus{
 				Name: newest.String(), ArchivedAt: metav1.NewTime(newest.at),
 			}
+			// Most new segments only prolong the archive. The result can change
+			// when the backup waits for them, or when a new timeline begins.
+			if last.awaitsWAL && newest.walgSegment != from || newest.timeline != from.timeline {
+				checkDue = true
+			}
 		}
 		found = newest != nil
 	}
-	checkDue := last.due(br, p.LatestBackup.Name, forcedAt, now)
-	// putOff keeps the check due until it has run, also if the annotation that
-	// asked for it has been honoured in the meantime.
+	// putOff keeps the check due until it has run, whatever asked for it.
 	putOff := func() {
 		if checkDue {
-			last.settled = false
+			last.settled, last.since = false, last.at // no pause
 			r.walgChecks.Store(br.Name, last)
 		}
 	}
@@ -155,8 +163,12 @@ func (r *BackupRepositoryReconciler) probeWalg(
 
 	check := store.checkNewestBackup(checkCtx, now)
 	check.condition = replaceResult(last.condition, check.condition)
-	check.at, check.generation, check.location = now, br.Generation, last.location
+	check.at, check.since, check.generation, check.location = now, now, br.Generation, last.location
+	if check.condition.Message == last.condition.Message {
+		check.since = last.since
+	}
 	r.walgChecks.Store(br.Name, check)
+	br.Status.LastCompletenessCheckAt = check.checkedAt()
 	p.BackupComplete = check.condition
 	return false
 }
@@ -169,26 +181,49 @@ func (r *BackupRepositoryReconciler) lastWalgCheck(br *aretev1alpha1.BackupRepos
 	if v, ok := r.walgChecks.Load(br.Name); ok && v.(walgCheck).location == location {
 		return v.(walgCheck)
 	}
-	c := preservedCondition(br, aretev1alpha1.ConditionBackupComplete)
-	if c == nil {
-		c = condUnknown(aretev1alpha1.ReasonLayerTwoNotYetAvailable,
+	check := walgCheck{since: now, generation: br.Generation, location: location}
+	if at := br.Status.LastCompletenessCheckAt; at != nil && !forceTimestampInFuture(at.Time, now) {
+		check.at = at.Time
+	}
+	check.condition = preservedCondition(br, aretev1alpha1.ConditionBackupComplete)
+	if c := check.condition; c == nil || c.Status == metav1.ConditionTrue && check.at.IsZero() {
+		// Never checked, or good, but nothing says since when.
+		check.condition = condUnknown(aretev1alpha1.ReasonLayerTwoNotYetAvailable,
 			"the files of the newest base backup have not been checked yet")
 	}
-	check := walgCheck{condition: c, at: now, generation: br.Generation, location: location}
 	r.walgChecks.Store(br.Name, check)
 	return check
+}
+
+// checkedAt is the time of the check as it is written to status.
+func (c walgCheck) checkedAt() *metav1.Time {
+	if c.at.IsZero() {
+		return nil
+	}
+	return new(metav1.NewTime(c.at))
 }
 
 // due reports whether the newest base backup should be checked again. The
 // check costs more than a probe should every few minutes. It runs
 //   - on the first probe after a start or after the spec changed,
 //   - when a newer base backup has finished,
-//   - on every probe while the last result was not a plain "complete",
 //   - when an operator forces a validation,
-//   - and otherwise once per metadataValidationInterval.
+//   - and otherwise after a pause.
+//
+// probeWalg adds the arrival of WAL that can change the result.
 func (c walgCheck) due(br *aretev1alpha1.BackupRepository, newest string, forcedAt, now time.Time) bool {
-	return c.generation != br.Generation || c.backup != newest || !c.settled ||
-		!c.at.After(forcedAt) || now.Sub(c.at) >= br.Spec.MetadataValidationInterval.Duration
+	return c.generation != br.Generation || c.backup != newest ||
+		!c.at.After(forcedAt) || now.Sub(c.at) >= c.pause(br.Spec.MetadataValidationInterval.Duration)
+}
+
+// pause is how long after a check the next one is due. A plain "complete"
+// stands for the interval. Any other result is checked again after as long as
+// it has lasted, so the pause doubles from check to check up to the interval.
+func (c walgCheck) pause(interval time.Duration) time.Duration {
+	if c.settled {
+		return interval
+	}
+	return min(interval, c.at.Sub(c.since))
 }
 
 // expired returns the condition while the next check waits for its turn. The
@@ -280,6 +315,7 @@ func (s walgStore) checkBackup(ctx context.Context, backup walgBackup, now time.
 	if err != nil {
 		return fail(err)
 	}
+	out.awaitsWAL = wal.short
 	switch {
 	case len(wal.broken) > 0:
 		out.condition = condFalse(aretev1alpha1.ReasonWALSegmentsMissing,

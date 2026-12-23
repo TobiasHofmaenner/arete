@@ -185,8 +185,9 @@ type BackupRepositorySpec struct {
 	// metadataValidationInterval is how often the E2 (format-aware metadata)
 	// validation Job runs (wal-g backup-list, restic check). For wal-g it is
 	// also how often the files of the newest base backup and the WAL behind it
-	// are checked (condition BackupComplete); a new base backup is checked on
-	// the next probe. Bounded to [1h, 24h].
+	// are checked (condition BackupComplete). A new base backup is checked on
+	// the next probe, and any result but "complete" is checked again earlier,
+	// with a growing pause. Bounded to [1h, 24h].
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('24h')",message="metadataValidationInterval must be between 1h and 24h"
 	// +required
 	MetadataValidationInterval metav1.Duration `json:"metadataValidationInterval"`
@@ -611,6 +612,13 @@ type BackupRepositoryStatus struct {
 	// database before alerting on it.
 	// +optional
 	ObservedNewestWALSegment *WALSegmentStatus `json:"observedNewestWALSegment,omitempty"`
+
+	// lastCompletenessCheckAt is when arete last checked the newest base backup
+	// and the WAL behind it, whatever the outcome (wal-g only). The
+	// BackupComplete condition carries the outcome. A result that is True
+	// expires when no newer check has finished in time.
+	// +optional
+	LastCompletenessCheckAt *metav1.Time `json:"lastCompletenessCheckAt,omitempty"`
 
 	// observedInventory is arete's direct measurement of repository contents,
 	// from a full listing. Recomputed once per metadataValidationInterval, at

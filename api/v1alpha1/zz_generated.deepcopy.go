@@ -321,6 +321,10 @@ func (in *BackupRepositoryStatus) DeepCopyInto(out *BackupRepositoryStatus) {
 		*out = new(WALSegmentStatus)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.LastCompletenessCheckAt != nil {
+		in, out := &in.LastCompletenessCheckAt, &out.LastCompletenessCheckAt
+		*out = (*in).DeepCopy()
+	}
 	if in.ObservedInventory != nil {
 		in, out := &in.ObservedInventory, &out.ObservedInventory
 		*out = new(InventoryStatus)

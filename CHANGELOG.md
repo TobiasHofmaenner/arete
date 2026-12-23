@@ -56,7 +56,11 @@ of the GitHub release.
   segments of another size than 16 MB need `WALG_PG_WAL_SIZE` in
   `spec.s3.extraEnv`. When a former primary archives on after a failover, the
   names may not show where the new timeline begins. The condition is then `Unknown`
-  with the reason `TimelineStartUnknown` until the next base backup.
+  with the reason `TimelineStartUnknown`. The check runs once per
+  `metadataValidationInterval` and for every new base backup, and is repeated
+  earlier, with a growing pause, while its result is not a plain "complete".
+  `status.lastCompletenessCheckAt` says when it last ran, and a good result
+  expires also across restarts.
 - Alert `AreteBackupIncomplete` (critical) for that condition.
 - `status.observedNewestWALSegment` and metric
   `arete_newest_wal_segment_age_seconds`: the last archived WAL segment. Its age

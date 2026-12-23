@@ -111,6 +111,136 @@ func TestProbeWalg_CheckSchedule(t *testing.T) {
 	}
 }
 
+// The check lists all WAL behind the backup and takes the only turn for long
+// listings. A gap can stay for days, until the next base backup.
+func TestProbeWalg_PauseGrowsWhileTheResultStays(t *testing.T) {
+	const files = walgPrefix + "/basebackups_005/base_000000010000000000000005/"
+	w := newWalgRepo(t)
+	w.backup(1, 5, 7, t0, "")
+	w.wal(1, 5, 20, t1)
+	w.remove(walgPrefix + "/wal_005/" + segName(1, 10))
+	r, br := &BackupRepositoryReconciler{}, w.walgBR()
+
+	var checks []int
+	for minute := 0; minute < 24*60; minute += 10 {
+		now := t2.Add(time.Duration(minute) * time.Minute)
+		w.wal(1, 21+uint64(minute/10), 21+uint64(minute/10), now) // the database is in use
+		before := w.listedKeys[files]
+		if p := w.probe(r, br, time.Time{}, now); p.BackupComplete.Status != condIsFalse {
+			t.Fatalf("after %d minutes: %+v", minute, p.BackupComplete)
+		}
+		if w.listedKeys[files] > before {
+			checks = append(checks, minute)
+		}
+	}
+	if want := []int{0, 10, 20, 40, 80, 160, 320, 640, 1000, 1360}; !slices.Equal(checks, want) {
+		t.Errorf("checked after %v minutes, want %v", checks, want)
+	}
+
+	// The next base backup settles it, and is not kept waiting.
+	now := t2.Add(24 * time.Hour)
+	w.backup(1, 100, 101, now, "")
+	if p := w.probe(r, br, time.Time{}, now); p.BackupComplete.Status != condIsTrue {
+		t.Errorf("a new base backup: %+v", p.BackupComplete)
+	}
+}
+
+// WAL that can change the result does not have to wait for the pause.
+func TestProbeWalg_NewWALThatMatters(t *testing.T) {
+	const files = walgPrefix + "/basebackups_005/"
+	w := newWalgRepo(t)
+	name := w.backup(1, 5, 7, t0, "")
+	r, br := &BackupRepositoryReconciler{}, w.walgBR()
+	now := t2
+	want := func(what string, checked bool, status metav1.ConditionStatus) {
+		t.Helper()
+		before := w.listedKeys[files+name+"/"]
+		p := w.probe(r, br, time.Time{}, now)
+		if got := w.listedKeys[files+name+"/"] > before; got != checked || p.BackupComplete.Status != status {
+			t.Errorf("%s: checked = %v, want %v; BackupComplete = %+v, want %s", what, got, checked, p.BackupComplete, status)
+		}
+		now = now.Add(time.Minute)
+	}
+
+	// The archiver did not work while the backup was made.
+	want("no WAL at all", true, condIsFalse)
+	hoursLater := func() {
+		t.Helper()
+		now = now.Add(5 * time.Hour)
+		want("the same after hours", true, condIsFalse)
+		want("a minute after that", false, condIsFalse)
+	}
+	hoursLater()
+	w.wal(1, 5, 6, now)
+	want("the archive approaches the end of the backup", true, condIsFalse)
+	hoursLater()
+	r.listings.start(someoneElse)
+	w.wal(1, 7, 7, now)
+	want("the archive reaches the end of the backup, but the line does not move", false, condIsFalse)
+	r.listings.leave(someoneElse)
+	want("its turn has come", true, condIsTrue)
+	w.wal(1, 8, 9, now)
+	want("more WAL", false, condIsTrue)
+
+	// A failover. Its first segment is lost.
+	w.history(2, now.Add(-2*walgSettleTime))
+	w.wal(2, 11, 11, now.Add(-2*walgSettleTime))
+	want("a new timeline", true, condIsFalse)
+}
+
+// The time of the last check outlives the process. Otherwise every restart would
+// make an old result count as new, however long nothing has been checked.
+func TestProbeWalg_RestartDoesNotRenewTheResult(t *testing.T) {
+	w := newWalgRepo(t)
+	w.backup(1, 5, 7, t0, "")
+	w.wal(1, 5, 20, t1)
+	br := w.walgBR()
+	br.Status.ObservedLocation = repositoryLocation(br.Spec)
+	probe := func(r *BackupRepositoryReconciler, now time.Time) *metav1.Condition {
+		t.Helper()
+		p := w.probe(r, br, time.Time{}, now)
+		setCond(br, aretev1alpha1.ConditionBackupComplete, p.BackupComplete)
+		return find(br, aretev1alpha1.ConditionBackupComplete)
+	}
+	blocked := func() *BackupRepositoryReconciler { // a new process whose line does not move
+		r := &BackupRepositoryReconciler{}
+		r.listings.start(someoneElse)
+		return r
+	}
+	r := &BackupRepositoryReconciler{}
+	wantCond(t, probe(r, t2), condIsTrue, aretev1alpha1.ReasonProbeSucceeded)
+	if at := br.Status.LastCompletenessCheckAt; at == nil || !at.Time.Equal(t2) {
+		t.Fatalf("lastCompletenessCheckAt = %v, want %v", at, t2)
+	}
+
+	// The time belongs to the condition, also if a status patch was lost.
+	br.Status.LastCompletenessCheckAt = nil
+	probe(r, t2.Add(10*time.Minute))
+	if at := br.Status.LastCompletenessCheckAt; at == nil || !at.Time.Equal(t2) {
+		t.Errorf("lastCompletenessCheckAt = %v after a lost patch, want %v", at, t2)
+	}
+
+	// The result stands for 6 h, 10 min probe interval and 2 h in the line.
+	wantCond(t, probe(blocked(), t2.Add(4*time.Hour)), condIsTrue, aretev1alpha1.ReasonProbeSucceeded)
+	wantCond(t, probe(blocked(), t2.Add(8*time.Hour)), condIsTrue, aretev1alpha1.ReasonProbeSucceeded)
+	if at := br.Status.LastCompletenessCheckAt; at == nil || !at.Time.Equal(t2) {
+		t.Errorf("lastCompletenessCheckAt = %v without a check, want still %v", at, t2)
+	}
+	wantCond(t, probe(blocked(), t2.Add(9*time.Hour)), condIsUnknown, aretev1alpha1.ReasonValidationOverdue)
+	wantCond(t, probe(&BackupRepositoryReconciler{}, t2.Add(10*time.Hour)), condIsTrue, aretev1alpha1.ReasonProbeSucceeded)
+
+	// Good, but nothing says since when: the installed CRD does not know the
+	// field, or the clock was set back.
+	for name, at := range map[string]*metav1.Time{"no time": nil, "a time in the future": mtime(t2.Add(48 * time.Hour))} {
+		setCond(br, aretev1alpha1.ConditionBackupComplete, condTrue(aretev1alpha1.ReasonProbeSucceeded, "complete"))
+		br.Status.LastCompletenessCheckAt = at
+		if c := probe(blocked(), t2.Add(10*time.Hour)); c.Status != condIsUnknown ||
+			c.Reason != aretev1alpha1.ReasonLayerTwoNotYetAvailable {
+			t.Errorf("%s: BackupComplete = %+v, want Unknown because nothing is known", name, c)
+		}
+	}
+}
+
 func TestProbeWalg_KeepsTheVerdictWhenNothingNewIsKnown(t *testing.T) {
 	w := newWalgRepo(t)
 	w.backup(1, 5, 7, t0, "")
@@ -289,8 +419,9 @@ func TestProbeWalg_ChangedLocation(t *testing.T) {
 	br.Spec.S3.Prefix = "tenant/moved"
 	br.Generation++
 	discardObsoleteResults(br, t2)
-	if br.Status.ObservedNewestWALSegment != nil {
-		t.Errorf("the newest segment of the old location is still in status: %+v", br.Status.ObservedNewestWALSegment)
+	if br.Status.ObservedNewestWALSegment != nil || br.Status.LastCompletenessCheckAt != nil {
+		t.Errorf("still in status from the old location: newest segment %+v, check at %v",
+			br.Status.ObservedNewestWALSegment, br.Status.LastCompletenessCheckAt)
 	}
 	w.bucketErr = "AccessDenied" // the new location cannot be read yet
 	if p = w.probe(r, br, time.Time{}, t2); p.BackupComplete.Status != condIsUnknown ||
@@ -496,6 +627,9 @@ func TestReconcile_WalgBackupComplete(t *testing.T) {
 	}
 	if wal := got.Status.ObservedNewestWALSegment; wal == nil || wal.Name != segName(1, 20) {
 		t.Errorf("newest segment = %+v", wal)
+	}
+	if at := got.Status.LastCompletenessCheckAt; at == nil || at.Before(mtime(now.Truncate(time.Second))) {
+		t.Errorf("lastCompletenessCheckAt = %v, want the time of this reconcile", at)
 	}
 
 	// One event when it is found, none while it lasts.

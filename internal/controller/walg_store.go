@@ -440,7 +440,8 @@ type walgContinuity struct {
 	broken      []string // evidence that a restore fails or stops early
 	pending     []string // WAL the backup needs that may still be on its way
 	late        []string // other files that may still be on their way
-	unproven    string   // why the names do not show everything, "" if they do
+	unproven    string   // why the archive does not prove that a restore gets everything, "" if it does
+	short       bool     // the archive ends before the end of the backup
 	first, last walgSegment
 	count       int // segments present from first to last
 }
@@ -543,6 +544,7 @@ func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walg
 	}
 	if next <= finish {
 		gap(finish, span.completed, "")
+		out.short = true
 	}
 	if timeline := a.unprovenStart(span.timeline, target, size); timeline != 0 {
 		out.unproven = fmt.Sprintf("the names in the archive do not show where timeline %08X begins, because an older "+
