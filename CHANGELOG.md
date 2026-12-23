@@ -173,9 +173,8 @@ of the GitHub release.
   interval, also when it was started by hand. The pause doubles while there is no
   good result, up to the interval. A full retrieval without
   `fullRetrievalInterval` is never repeated.
-- A full retrieval that fails while its volume is full (less than 64 MiB and less
-  than a tenth of it free) gives no answer (`ValidatorVolumeFull`). It was reported
-  as `False`.
+- A full retrieval that fails because its volume is full gives no answer
+  (`ValidatorVolumeFull`). It was reported as `False`.
 - In a full retrieval, wal-g gives up on a file it cannot extract about seven
   minutes after the first attempt, whatever `WALG_DOWNLOAD_FILE_RETRIES` in
   `spec.s3.extraEnv` says. With its default it goes on for more than an hour, and

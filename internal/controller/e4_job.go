@@ -221,13 +221,12 @@ const e4WorkDir = "/work"
 // neither uses this one. It is the number of the error ENOSPC.
 const e4VolumeFull = 28
 
-// e4CheckVolume replaces the exit code in $RC when the tool failed and less
-// than 64 MiB and less than a tenth of the work volume are free. It has to run
-// before anything is deleted there. A write fails as soon as the rest is
-// smaller than what is written, so the volume does not have to be full to the
-// last block. On a small volume 64 MiB alone would say nothing.
-var e4CheckVolume = "if [ $RC -ne 0 ] && df -Pk \"$W\" 2>/dev/null | " +
-	"awk 'NR==2 && $4 < 65536 && $4 * 10 < $2 {full=1} END {exit !full}'; then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
+// e4CheckVolume replaces the exit code in $RC when the tool failed and said in
+// its output ($L) that the volume was full. How much is free afterwards does not
+// show it: both tools delete a file that they could not write to the end, and
+// for wal-g that can be a gigabyte.
+var e4CheckVolume = "if [ $RC -ne 0 ] && grep -q -e 'no space left on device' -e 'disk quota exceeded' \"$L\"; " +
+	"then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
 
 // e4Script returns the shell script an E4 Job runs. workDir is a parameter
 // so tests can run the script outside a pod.
@@ -235,7 +234,8 @@ var e4CheckVolume = "if [ $RC -ne 0 ] && df -Pk \"$W\" 2>/dev/null | " +
 // The script's exit status must be the validator's. The tool's output goes
 // to a file and is tailed afterwards: piping it into tail made $? the exit
 // status of tail, which is always 0, so a failed retrieval was reported as
-// a successful one.
+// a successful one. The file is not on the work volume, because it could not
+// be written either when that is full.
 func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error) {
 	switch format {
 	case aretev1alpha1.BackupFormatWalg:
@@ -250,13 +250,13 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// would hide the rejection. With 2 it gives up about seven minutes
 		// after the first attempt, which still covers a short outage.
 		return "set -e; " +
-			"W='" + workDir + "'; " +
+			"W='" + workDir + "'; L=$(mktemp); " +
 			"rm -rf \"$W/extract\" \"$W/.wal-g\"; " +
 			"mkdir -p \"$W/extract\"; " +
 			"START=$(date +%s); " +
-			"RC=0; WALG_DOWNLOAD_FILE_RETRIES=2 wal-g backup-fetch \"$W/extract\" LATEST >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			"RC=0; WALG_DOWNLOAD_FILE_RETRIES=2 wal-g backup-fetch \"$W/extract\" LATEST >\"$L\" 2>&1 || RC=$?; " +
 			e4CheckVolume +
-			"tail -10 \"$W/arete-e4.log\"; " +
+			"tail -10 \"$L\"; " +
 			"END=$(date +%s); " +
 			"DURATION=$((END - START)); " +
 			"[ $DURATION -lt 1 ] && DURATION=1; " +
@@ -285,21 +285,16 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// treatment as E2/E3; E4 is on-demand and the operator can wait
 		// out a VolSync mover holding the lock. See jobActiveDeadline
 		// for the wall-clock upper bound.
-		//
-		// --with-cache: check uses the cache directory itself instead of a
-		// temporary one that it deletes on exit, which would hide that the
-		// volume was full. The directory is empty at the start, so nothing is
-		// taken from an older cache.
 		return "set -e; " +
-			"W='" + workDir + "'; " +
+			"W='" + workDir + "'; L=$(mktemp); " +
 			"rm -rf \"$W/cache\"; " +
 			"mkdir -p \"$W/cache\"; " +
 			"export RESTIC_CACHE_DIR=\"$W/cache\"; " +
 			"RX_BEFORE=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +
 			"START=$(date +%s); " +
-			"RC=0; restic --retry-lock 15m check --with-cache --read-data >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			"RC=0; restic --retry-lock 15m check --read-data >\"$L\" 2>&1 || RC=$?; " +
 			e4CheckVolume +
-			"tail -10 \"$W/arete-e4.log\"; " +
+			"tail -10 \"$L\"; " +
 			"END=$(date +%s); " +
 			"RX_AFTER=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +
 			"BYTES=$((RX_AFTER - RX_BEFORE)); " +
