@@ -302,11 +302,7 @@ func (h *harness) validate(annotation string) *aretev1alpha1.BackupRepository {
 		nextSecond() // or an earlier run would count for the annotation
 		br.Annotations = map[string]string{annotation: time.Now().UTC().Format(time.RFC3339)}
 	}
-	// Kubernetes deletes a finished Job after ten minutes. Here it goes at once,
-	// because two runs of a level in the same minute have the same Job name.
-	if err := errors.Join(h.client.Update(ctx, secret), h.client.Update(ctx, br),
-		h.client.DeleteAllOf(ctx, &batchv1.Job{}, client.InNamespace(namespace)),
-		h.client.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(namespace))); err != nil {
+	if err := errors.Join(h.client.Update(ctx, secret), h.client.Update(ctx, br)); err != nil {
 		h.t.Fatal(err)
 	}
 	for range 10 {

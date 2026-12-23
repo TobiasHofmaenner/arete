@@ -1005,6 +1005,7 @@ func (r *BackupRepositoryReconciler) ingestE4Result(
 		stats.TriggerSource = e4TriggerSource(job)
 	}
 	if !jobSucceeded(job) {
+		logs, _, _ = strings.Cut(logs, "\nSTATS ") // the last line does not say why it failed
 		return condFalse(
 			aretev1alpha1.ReasonFullRetrievalFailed,
 			fmt.Sprintf("full retrieval failed; last log: %s", r.lastLogLine(ctx, br, logs)),

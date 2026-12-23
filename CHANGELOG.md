@@ -269,6 +269,10 @@ of the GitHub release.
   backup had been rejected. The condition is now `Unknown` with the reason
   `ValidationResultLost`, unless `fullRetrievalInterval` has the run repeated. The
   annotation is removed only after the started run was recorded in the status.
+- A second `arete.io/force-e4` within a minute was removed without starting
+  anything.
+- The message of a rejected full retrieval quoted arete's own statistics. It now
+  quotes the last line of the validator.
 - The documentation of `fullRetrievalPVCSize` claimed that the size of the
   largest object is enough, and named limits that do not exist. wal-g restores
   the whole database to the volume.

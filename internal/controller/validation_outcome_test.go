@@ -574,6 +574,26 @@ func forcedE4(name string) *aretev1alpha1.BackupRepository {
 	return br
 }
 
+// Somebody reads why the backup was rejected, repairs it, and asks for another
+// full retrieval, all within a minute.
+func TestReconcile_SecondFullRetrievalInTheSameMinute(t *testing.T) {
+	l := startLifecycle(t, forcedE4("again-e4"))
+	l.reconcile()
+	l.finish(labelLevelE4, 1, "ERROR: failed to decrypt\nSTATS rc=1 duration=10 bytes=5 objects=1 failed=1")
+	c := find(l.reconcile(), aretev1alpha1.ConditionFullRetrievalCompleted)
+	wantCond(t, c, metav1.ConditionFalse, aretev1alpha1.ReasonFullRetrievalFailed)
+	if !strings.Contains(c.Message, "failed to decrypt") || strings.Contains(c.Message, "STATS") {
+		t.Errorf("message = %q, want what the tool said last", c.Message)
+	}
+
+	l.update(func(br *aretev1alpha1.BackupRepository) {
+		br.Annotations = map[string]string{aretev1alpha1.AnnotationForceE4: time.Now().Format(time.RFC3339)}
+	})
+	if br := l.reconcile(); br.Status.FullRetrievalStartedAt == nil || countJobs(t, l.r) != 2 {
+		t.Errorf("the second full retrieval was not started: %d Jobs", countJobs(t, l.r))
+	}
+}
+
 // Kubernetes deletes a finished Job after ten minutes. If arete does not read
 // it in that time, a rejection must not vanish.
 func TestReconcile_ResultOfAFullRetrievalIsLost(t *testing.T) {

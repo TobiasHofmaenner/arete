@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
@@ -96,7 +98,6 @@ func ParseValidationJobResources(raw string) (corev1.ResourceRequirements, error
 // validatorRun is what differs between the validation Jobs of the levels.
 type validatorRun struct {
 	level         string
-	jobName       string
 	command, args []string
 	env           []corev1.EnvVar
 	deadline      time.Duration
@@ -110,6 +111,19 @@ const tmpVolumeName = "tmp"
 // validationJobTTL is how long a finished Job stays before Kubernetes deletes
 // it. The result has to be read within that time.
 const validationJobTTL = 10 * time.Minute
+
+// validationJobName names the next Job of a level. The name depends on the
+// object, its spec, the current minute and the force annotations: a reconcile
+// that does not see yet that the Job was created gets the same name again, and
+// a new annotation is a new request, even within the same minute.
+func validationJobName(br *aretev1alpha1.BackupRepository, level string) string {
+	hash := sha256.Sum256(fmt.Appendf(nil, "%s %s %d %s %s %s", br.UID, level, br.Generation,
+		time.Now().UTC().Format("20060102-1504"),
+		br.Annotations[aretev1alpha1.AnnotationForceRevalidate], br.Annotations[aretev1alpha1.AnnotationForceE4]))
+	// At most 52 characters, which leaves room for the suffix of the pod.
+	base := fmt.Sprintf("arete-%s-%s", level, br.Name)
+	return fmt.Sprintf("%s-%s", base[:min(len(base), 40)], hex.EncodeToString(hash[:4]))
+}
 
 // newValidationJob builds the Job for one validation run. It runs in the
 // namespace of the credentials Secret, so that it can use the Secret, and is
@@ -127,7 +141,7 @@ func (r *BackupRepositoryReconciler) newValidationJob(
 	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        run.jobName,
+			Name:        validationJobName(br, run.level),
 			Namespace:   br.Spec.S3.CredentialsSecret.Namespace,
 			Labels:      labels(),
 			Annotations: map[string]string{annotationLocation: repositoryLocation(br.Spec)},

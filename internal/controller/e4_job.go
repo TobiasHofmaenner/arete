@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -81,18 +79,6 @@ func lostFullRetrieval(br *aretev1alpha1.BackupRepository, l validationLevel, st
 		"the full retrieval started at %s has no Job any more and arete had not read its result, "+
 			"which may have been a rejection; %s", stamp(startedAt.Time), l.proven()))
 	return out
-}
-
-// e4JobName produces a deterministic name unique per (BR, time-bucket).
-func e4JobName(br *aretev1alpha1.BackupRepository) string {
-	now := time.Now().UTC().Format("20060102-1504")
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s-e4-%d-%s", br.Name, br.Generation, now))
-	short := hex.EncodeToString(hash[:4])
-	base := fmt.Sprintf("arete-e4-%s", br.Name)
-	if len(base) > 40 {
-		base = base[:40]
-	}
-	return fmt.Sprintf("%s-%s", base, short)
 }
 
 // e4WorkVolumeName names the volume a full retrieval writes to.
@@ -191,7 +177,6 @@ func (r *BackupRepositoryReconciler) spawnE4Job(
 	}
 	job, err := r.newValidationJob(br, validatorRun{
 		level:    labelLevelE4,
-		jobName:  e4JobName(br),
 		command:  cmd,
 		args:     args,
 		env:      env,

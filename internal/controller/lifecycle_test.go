@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -128,8 +129,11 @@ func (l *lifecycle) reconcile() *aretev1alpha1.BackupRepository {
 func (l *lifecycle) update(change func(*aretev1alpha1.BackupRepository)) {
 	l.t.Helper()
 	br := l.get()
+	before := br.DeepCopy()
 	change(br)
-	br.Generation++ // the API server does this
+	if !reflect.DeepEqual(before.Spec, br.Spec) {
+		br.Generation++ // the API server does this
+	}
 	if err := l.r.Update(context.Background(), br); err != nil {
 		l.t.Fatal(err)
 	}

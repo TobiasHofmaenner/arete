@@ -317,12 +317,6 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 // annotate asks for a validation of a repository and returns the time it used.
 func annotate(name, annotation string) string {
 	GinkgoHelper()
-	last := getRepository(Default, name).Status.LastFullRetrieval
-	if last != nil && annotation == aretev1alpha1.AnnotationForceE4 {
-		// The name of a Job contains the minute in which it was created. A
-		// second full retrieval in the same minute would not start.
-		time.Sleep(time.Until(last.CompletedAt.Truncate(time.Minute).Add(time.Minute)))
-	}
 	at := now()
 	run("kubectl", "annotate", "--overwrite", "backuprepository", name, annotation+"="+at)
 	return at

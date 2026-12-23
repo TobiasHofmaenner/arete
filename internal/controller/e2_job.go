@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"sort"
@@ -177,7 +175,6 @@ func (r *BackupRepositoryReconciler) spawnE2Job(
 ) (*batchv1.Job, error) {
 	job, err := r.newValidationJob(br, validatorRun{
 		level:    labelLevelE2,
-		jobName:  e2JobName(br),
 		command:  e2CommandFor(br.Spec.Format, autoCleanStaleLocks(br)),
 		args:     e2ArgsFor(br.Spec.Format),
 		env:      validatorEnv(br.Spec),
@@ -230,22 +227,6 @@ func restrictedContainerSecurityContext() *corev1.SecurityContext {
 // burns the full 30m wall-clock is the genuine 'lock never clears'
 // case and gets killed loudly — preserves the strict contract.
 const jobActiveDeadline = 30 * time.Minute
-
-// e2JobName produces a deterministic name unique per (BR, time-bucket).
-// Including a short hash of (BR generation + current minute) ensures
-// successive cycles get distinct names and avoid collision with the
-// previous Job that may still be in TTL grace.
-func e2JobName(br *aretev1alpha1.BackupRepository) string {
-	now := time.Now().UTC().Format("20060102-1504")
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s-%d-%s", br.Name, br.Generation, now))
-	short := hex.EncodeToString(hash[:4])
-	// Job name max 52 chars (k8s limit minus pod-name suffix headroom).
-	base := fmt.Sprintf("arete-e2-%s", br.Name)
-	if len(base) > 40 {
-		base = base[:40]
-	}
-	return fmt.Sprintf("%s-%s", base, short)
-}
 
 // validatorImageFor returns the configured image for the format, or a
 // loud error if the controller wasn't configured with one (chart bug —

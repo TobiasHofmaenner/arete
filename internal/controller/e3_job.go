@@ -19,8 +19,6 @@ package controller
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,18 +41,6 @@ func (r *BackupRepositoryReconciler) listE3Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
 	return r.listValidationJobs(ctx, r.Client, br, labelLevelE3)
-}
-
-// e3JobName produces a deterministic name unique per (BR, time-bucket).
-func e3JobName(br *aretev1alpha1.BackupRepository) string {
-	now := time.Now().UTC().Format("20060102-1504")
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s-e3-%d-%s", br.Name, br.Generation, now))
-	short := hex.EncodeToString(hash[:4])
-	base := fmt.Sprintf("arete-e3-%s", br.Name)
-	if len(base) > 40 {
-		base = base[:40]
-	}
-	return fmt.Sprintf("%s-%s", base, short)
 }
 
 // errNoSample says that a sampled retrieval cannot start yet, because there is
@@ -111,7 +97,6 @@ func (r *BackupRepositoryReconciler) spawnE3Job(
 	}
 	job, err := r.newValidationJob(br, validatorRun{
 		level:    labelLevelE3,
-		jobName:  e3JobName(br),
 		command:  cmd,
 		args:     args,
 		env:      env,
