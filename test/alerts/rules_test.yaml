@@ -112,6 +112,33 @@ tests:
           - labels: '{br="listing"}'
             value: 1
 
+  - name: a wait alerts although its reason changes, and names the current one
+    interval: 1m
+    input_series:
+      # Due after ten minutes (600 s). Either reason lasts for ten minutes.
+      - series: arete_validation_waiting_since_timestamp_seconds{br="both", format="walg", level="e3", reason="LimitReached", pod="a"}
+        values: _x10 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale
+      - series: arete_validation_waiting_since_timestamp_seconds{br="both", format="walg", level="e3", reason="ListingPending", pod="a"}
+        values: _x20 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9
+    alert_rule_test:
+      - eval_time: 144m
+        alertname: AreteValidationWaiting
+        exp_alerts: []
+      - eval_time: 155m
+        alertname: AreteValidationWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, br: both, format: walg, level: e3}
+            exp_annotations:
+              summary: "BackupRepository both e3 is overdue and does not start"
+              description: |
+                The e3 validation of both has been due for
+                2h 25m 0s. Reason: LimitReached.
+                LimitReached: too many repositories for the limit
+                (chart value validationJobs.maxConcurrent), or Jobs that do not end.
+                RepositoryBusy: another validation of the same repository runs.
+                ListingPending: a sampled retrieval needs a full listing of the
+                repository, and others are listed first or the last attempt failed.
+
   - name: an inventory that is not renewed, or was never taken
     interval: 5m
     input_series:

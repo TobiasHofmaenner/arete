@@ -232,7 +232,7 @@ spec:
     # also fires while the controller hangs.
     - alert: AreteValidationWaiting
       expr: |
-        time() - max by (br, format, level, reason) (
+        time() - max by (br, format, level) (
           arete_validation_waiting_since_timestamp_seconds{reason=~"LimitReached|RepositoryBusy|ListingPending"}
         ) > 2 * 3600
       for: 15m
@@ -242,7 +242,7 @@ spec:
         summary: "BackupRepository {{`{{ $labels.br }}`}} {{`{{ $labels.level }}`}} is overdue and does not start"
         description: |
           The {{`{{ $labels.level }}`}} validation of {{`{{ $labels.br }}`}} has been due for
-          {{`{{ $value | humanizeDuration }}`}}. Reason: {{`{{ $labels.reason }}`}}.
+          {{`{{ $value | humanizeDuration }}`}}. Reason: {{`{{ range $i, $s := printf "count by (reason) (arete_validation_waiting_since_timestamp_seconds{br=%q, level=%q})" $labels.br $labels.level | query }}{{ if $i }}, {{ end }}{{ $s.Labels.reason }}{{ end }}`}}.
           LimitReached: too many repositories for the limit
           (chart value validationJobs.maxConcurrent), or Jobs that do not end.
           RepositoryBusy: another validation of the same repository runs.
@@ -266,6 +266,10 @@ spec:
         and arete_e4_throughput_bytes_per_sec > 0
       for: 1h
       labels:
+    #
+    # Aggregated without the reason, which can change from probe to probe (an
+    # E3 run of a wal-g repository waits for a slot and for a listing). With it
+    # every change would start "for" again. The annotation looks it up.
         severity: warning
       annotations:
         summary: "BackupRepository {{`{{ $labels.br }}`}} E4 throughput regressed >30%"
