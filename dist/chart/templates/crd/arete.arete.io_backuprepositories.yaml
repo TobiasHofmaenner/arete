@@ -793,6 +793,20 @@ spec:
                 - archivedAt
                 - name
                 type: object
+              readFutureJobs:
+                description: |-
+                  readFutureJobs holds the UIDs of validation Jobs that ended in the future
+                  according to their own times, and whose result has been read. Those times
+                  cannot tell that, and a Job must count only once. Absent unless a clock in
+                  the cluster is wrong or was corrected.
+                items:
+                  description: |-
+                    UID is a type that holds unique ID values, including UUIDs.  Because we
+                    don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                    intent and helps make sure that UIDs and names do not get conflated.
+                  type: string
+                type: array
+                x-kubernetes-list-type: atomic
               verifiedLastSampledRetrievalAt:
                 description: |-
                   verifiedLastSampledRetrievalAt is when the most recent E3 run finished,

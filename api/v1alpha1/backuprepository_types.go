@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ----- enums -----
@@ -675,6 +676,14 @@ type BackupRepositoryStatus struct {
 	// ValidationResultLost.
 	// +optional
 	FullRetrievalStartedAt *metav1.Time `json:"fullRetrievalStartedAt,omitempty"`
+
+	// readFutureJobs holds the UIDs of validation Jobs that ended in the future
+	// according to their own times, and whose result has been read. Those times
+	// cannot tell that, and a Job must count only once. Absent unless a clock in
+	// the cluster is wrong or was corrected.
+	// +listType=atomic
+	// +optional
+	ReadFutureJobs []types.UID `json:"readFutureJobs,omitempty"`
 
 	// lastForceRevalidatedAt records the value of the
 	// `arete.io/force-revalidate` annotation that was most recently

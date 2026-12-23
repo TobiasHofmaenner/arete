@@ -252,6 +252,47 @@ func TestReconcile_FailureWhileTheStoreWasUnreachable(t *testing.T) {
 	}
 }
 
+// A clock was ahead while a Job ended, and Kubernetes does not delete a Job
+// that ended in the future.
+func TestReconcile_JobThatEndedInTheFutureIsReadOnce(t *testing.T) {
+	for exitCode, result := range map[int32]string{0: runSucceeded, 1: runRejected} {
+		t.Run(result, func(t *testing.T) {
+			l := startLifecycle(t, e2Only("future-job", time.Now().Add(-7*time.Hour)))
+			l.reconcile()
+			l.finish(labelLevelE2, exitCode, "[]")
+			job, future := l.job(labelLevelE2), metav1.NewTime(time.Now().Add(30*24*time.Hour))
+			if exitCode == 0 {
+				job.Status.CompletionTime = &future
+			}
+			job.Status.Conditions[0].LastTransitionTime = future
+			if err := l.r.Status().Update(t.Context(), job); err != nil {
+				t.Fatal(err)
+			}
+			read := l.reconcile().Status.VerifiedLastValidationAt
+			if time.Since(read.Time).Abs() > time.Minute {
+				t.Errorf("the run is recorded at %v", read)
+			}
+			l.setStatus(func(br *aretev1alpha1.BackupRepository) {
+				br.Status.VerifiedLastValidationAt = mtime(read.Add(-time.Minute))
+			})
+			l.events()
+			for range 2 {
+				if got := l.reconcile().Status.VerifiedLastValidationAt; !got.Time.Equal(read.Add(-time.Minute)) {
+					t.Errorf("the Job was read again: %v", got)
+				}
+			}
+			l.wantEvents()
+			if n := len(l.get().Status.ReadFutureJobs); n != 1 {
+				t.Errorf("%d Jobs are remembered", n)
+			}
+			l.deleteJobs()
+			if left := l.reconcile().Status.ReadFutureJobs; len(left) > 0 {
+				t.Errorf("a Job that is gone is still remembered: %v", left)
+			}
+		})
+	}
+}
+
 func TestReconcile_NoJobWhileTheStoreIsUnreachable(t *testing.T) {
 	l := startLifecycle(t, e2Only("no-store", time.Now().Add(-7*time.Hour)))
 	l.r.queue.waiting = map[string]queueTicket{l.name: {}} // it waited for a slot when the outage began

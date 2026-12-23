@@ -122,7 +122,7 @@ func (l validationLevel) afterJobs(jobs []batchv1.Job) validationLevel {
 	if job == nil {
 		return l
 	}
-	done := metav1.NewTime(jobCompletionTime(job))
+	done := metav1.NewTime(jobEndedAt(job, time.Now()))
 	if l.lastRun != nil && !done.After(l.lastRun.Time) {
 		return l
 	}

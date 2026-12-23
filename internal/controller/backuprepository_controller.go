@@ -427,12 +427,16 @@ func (r *BackupRepositoryReconciler) runValidations(
 	forceTS time.Time, force2, force3, force4 bool,
 ) (e2 e2Outcome, e3 levelOutcome, e4 e4Outcome) {
 	log := logf.FromContext(ctx)
-	busy, err := r.validationJobInFlight(ctx, br)
+	jobs, err := r.listValidationJobs(ctx, r.Client, br, "")
 	if err != nil {
-		// Unknown is treated as busy: better a late run than two at once.
 		log.Error(err, "list validation jobs")
-		busy = true
+	} else {
+		br.Status.ReadFutureJobs = slices.DeleteFunc(br.Status.ReadFutureJobs, func(uid types.UID) bool {
+			return !slices.ContainsFunc(jobs, func(j batchv1.Job) bool { return j.UID == uid })
+		})
 	}
+	// Unknown is treated as busy: better a late run than two at once.
+	busy := err != nil || firstActiveJob(jobs) != nil
 	free := !busy && p.Reachable
 	e2 = r.processE2(ctx, br, forceTS, force2, free)
 	free = free && !e2.jobActive && !e2.wait.queued()
@@ -447,6 +451,9 @@ func (r *BackupRepositoryReconciler) runValidations(
 		r.explainRejection(ctx, br, creds, p.storeAnswered(), l, outcomes[i])
 		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
 			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
+		}
+		if job := outcomes[i].finishedJob; job != nil && forceTimestampInFuture(jobCompletionTime(job), time.Now()) {
+			br.Status.ReadFutureJobs = append(br.Status.ReadFutureJobs, job.UID)
 		}
 	}
 
@@ -756,7 +763,7 @@ func (r *BackupRepositoryReconciler) readJobs(
 	if latest == nil {
 		return
 	}
-	completedAt := jobCompletionTime(latest)
+	completedAt := jobEndedAt(latest, time.Now())
 	if l.lastRun != nil && !completedAt.After(l.lastRun.Time) {
 		return // already read
 	}

@@ -196,20 +196,8 @@ func TestValidationJobs_OnlyOwnedJobsCount(t *testing.T) {
 	if out.completedResult != nil {
 		t.Fatal("a Job arete does not control was accepted as a validation result")
 	}
-	if busy, err := r.validationJobInFlight(context.Background(), br); err != nil || busy {
-		t.Fatalf("busy=%v err=%v", busy, err)
-	}
-}
-
-func TestValidationJobInFlight(t *testing.T) {
-	br := jobTestRepository()
-	running := finishedJob("e3-running", labelLevelE3, br, time.Now(), true)
-	running.Status = batchv1.JobStatus{Active: 1}
-	r := jobTestReconciler(t, running)
-
-	busy, err := r.validationJobInFlight(context.Background(), br)
-	if err != nil || !busy {
-		t.Fatalf("a running E3 Job must block other levels: busy=%v err=%v", busy, err)
+	if jobs, err := r.listValidationJobs(context.Background(), r.Client, br, ""); err != nil || len(jobs) > 0 {
+		t.Fatalf("Jobs=%v err=%v", jobs, err)
 	}
 }
 

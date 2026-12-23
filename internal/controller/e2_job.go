@@ -74,20 +74,6 @@ func (r *BackupRepositoryReconciler) listValidationJobs(
 	return owned, nil
 }
 
-// validationJobInFlight reports whether a validation Job of any level is
-// still running for br. arete runs at most one per repository at a time:
-// the levels contend for the repository lock (restic check takes it
-// exclusively), so overlapping runs fail each other.
-func (r *BackupRepositoryReconciler) validationJobInFlight(
-	ctx context.Context, br *aretev1alpha1.BackupRepository,
-) (bool, error) {
-	jobs, err := r.listValidationJobs(ctx, r.Client, br, "")
-	if err != nil {
-		return false, err
-	}
-	return firstActiveJob(jobs) != nil, nil
-}
-
 // listE2Jobs returns all E2 Jobs the controller has spawned for the given
 // BackupRepository (in any state — running, succeeded, failed, expired).
 func (r *BackupRepositoryReconciler) listE2Jobs(
@@ -143,6 +129,15 @@ func jobCompletionTime(j *batchv1.Job) time.Time {
 		}
 	}
 	return j.CreationTimestamp.Time
+}
+
+// jobEndedAt is jobCompletionTime, but now for a Job that ended in the future
+// (see jobsAtCurrentLocation).
+func jobEndedAt(j *batchv1.Job, now time.Time) time.Time {
+	if at := jobCompletionTime(j); !forceTimestampInFuture(at, now) {
+		return at
+	}
+	return now
 }
 
 // pickLatestCompletedJob returns the most recently finished Job out of the
