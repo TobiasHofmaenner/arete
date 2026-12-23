@@ -17,14 +17,18 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -178,6 +182,52 @@ type walgSample struct {
 	walgSegment
 	// first is set for the lowest archived segment of its timeline.
 	first bool
+}
+
+// e3FailedSegment finds the segment in the last line of a failed e3WalgScript.
+var e3FailedSegment = regexp.MustCompile(`WAL segment ([0-9A-F]{24}): `)
+
+// deletedByRetention reports whether a WAL segment is gone from the store and
+// no base backup needs it. Retention deletes the WAL in front of the oldest
+// base backup that is not permanent. For a permanent one it keeps the WAL
+// written while that backup was taken.
+func (s walgStore) deletedByRetention(ctx context.Context, segment walgSegment) (bool, error) {
+	exists := false
+	if err := s.list(ctx, walgWALDir+segment.String(), "", func(suffix string, _ minio.ObjectInfo) {
+		_, ok := parseWalgSegment(segment.String() + suffix)
+		exists = exists || ok
+	}); err != nil || exists {
+		return false, err
+	}
+	backups, err := s.backups(ctx)
+	if err != nil || len(backups) == 0 {
+		return false, err
+	}
+	for _, b := range backups {
+		start, ok := walgBackupStart(b.name)
+		if ok && (segment.timeline < start.timeline ||
+			cmp.Or(cmp.Compare(segment.high, start.high), cmp.Compare(segment.low, start.low)) < 0) {
+			continue // written before the backup
+		}
+		var backup struct {
+			Permanent bool   `json:"is_permanent"`
+			StartLSN  uint64 `json:"start_lsn"`
+			FinishLSN uint64 `json:"finish_lsn"`
+		}
+		body, err := getObjectBody(ctx, s.client, s.bucket, s.prefix+walgBackupDir+b.name+"/metadata.json")
+		if err != nil && s3ErrorCode(err) != minio.NoSuchKey {
+			return false, fmt.Errorf("read the metadata of base backup %s: %w", b.name, err)
+		}
+		// Without readable metadata the backup counts as an ordinary one.
+		if json.Unmarshal(body, &backup) != nil || !backup.Permanent {
+			return false, nil
+		}
+		sizes, err := s.segmentSizes(start, backup.StartLSN)
+		if err != nil || segment.number(sizes[0]) <= backup.FinishLSN/sizes[0] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // e3WalgScript builds the shell script that fetches the samples one after the

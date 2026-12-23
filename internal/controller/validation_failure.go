@@ -308,8 +308,12 @@ func explainFailedJob(
 // arete itself sees of the store explains why the validator failed. reachable
 // is the result of the probe made in this reconcile; br still has the
 // conditions of the one before, which was made while the validator ran.
+//
+// If the store cannot be asked right now, the result is not recorded. The Job
+// stays for ten minutes and is read again.
 func (r *BackupRepositoryReconciler) explainRejection(
-	br *aretev1alpha1.BackupRepository, reachable bool, l validationLevel, out *levelOutcome,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, reachable bool,
+	l validationLevel, out *levelOutcome,
 ) {
 	if out.completedResult == nil || out.completedResult.Status != metav1.ConditionFalse {
 		return
@@ -321,6 +325,32 @@ func (r *BackupRepositoryReconciler) explainRejection(
 		out.completedResult = condUnknown(aretev1alpha1.ReasonS3Unreachable,
 			"arete could not reach the store either when the validator failed, so this says nothing about the "+
 				"repository; "+out.completedResult.Message+"; "+l.proven())
+		return
+	}
+
+	// The sample of E3 is chosen before the Job runs, and retention can delete
+	// a segment in between.
+	name := e3FailedSegment.FindStringSubmatch(out.completedResult.Message)
+	if l.name != labelLevelE3 || br.Spec.Format != aretev1alpha1.BackupFormatWalg || name == nil {
+		return
+	}
+	segment, _ := parseWalgSegment(name[1])
+	s3Client, err := buildS3Client(br.Spec.S3, creds)
+	if err != nil {
+		return // the probe built the same client a moment ago
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	deleted, err := newWalgStore(s3Client, br.Spec).deletedByRetention(ctx, segment)
+	switch {
+	case err != nil:
+		logf.FromContext(ctx).Error(err, "could not check whether retention deleted a sampled WAL segment")
+		out.completedResult, out.completedAt, out.finishedJob = nil, nil, nil
+		out.recheckAfter = time.Minute
+	case deleted:
+		out.completedResult = condUnknown(aretev1alpha1.ReasonSampledSegmentDeleted, fmt.Sprintf(
+			"WAL segment %s was deleted after it had been chosen for the sample, and no base backup needs it; "+
+				"the next run draws a new sample; %s", segment, l.proven()))
 	}
 }
 

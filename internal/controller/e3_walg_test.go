@@ -19,12 +19,16 @@ package controller
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -206,4 +210,119 @@ func TestWalkRepository_SampleHoldsEachSegmentOnce(t *testing.T) {
 	if !slices.Equal(l.walSample, want) {
 		t.Errorf("samples = %v, want %v", l.walSample, want)
 	}
+}
+
+func TestWalgStore_DeletedByRetention(t *testing.T) {
+	permanent := func(w walgRepo, timeline uint32, from, to uint64) {
+		name := w.backup(timeline, from, to, t0, "")
+		w.put(walgPrefix+"/basebackups_005/"+name+"/metadata.json", fmt.Sprintf(
+			`{"is_permanent":true,"start_lsn":%d,"finish_lsn":%d}`,
+			from*defaultSegmentSize+40, to*defaultSegmentSize+4096), t0)
+	}
+	for name, tc := range map[string]struct {
+		store   func(w walgRepo)
+		segment string
+		want    bool
+	}{
+		"before the oldest base backup": {
+			func(w walgRepo) { w.backup(1, 20, 21, t0, ""); w.backup(1, 30, 31, t1, "") }, segName(1, 5), true},
+		"on a timeline from before the oldest base backup": {
+			func(w walgRepo) { w.backup(2, 20, 21, t0, "") }, segName(1, 25), true},
+		"it is still there": {
+			func(w walgRepo) { w.backup(1, 20, 21, t0, ""); w.wal(1, 5, 5, t0) }, segName(1, 5), false},
+		"behind the oldest base backup": {
+			func(w walgRepo) { w.backup(1, 4, 6, t0, ""); w.backup(1, 30, 31, t1, "") }, segName(1, 10), false},
+		"the first segment of the oldest base backup": {
+			func(w walgRepo) { w.backup(1, 20, 21, t0, "") }, segName(1, 20), false},
+		"behind a permanent base backup, before the others": {
+			func(w walgRepo) { permanent(w, 1, 4, 6); w.backup(1, 30, 31, t1, "") }, segName(1, 10), true},
+		"written during a permanent base backup": {
+			func(w walgRepo) { permanent(w, 1, 4, 6); w.backup(1, 30, 31, t1, "") }, segName(1, 6), false},
+		"no base backup is left": {
+			func(walgRepo) {}, segName(1, 5), false},
+		"only an upload metadata file is left of it": {
+			func(w walgRepo) {
+				w.backup(1, 20, 21, t0, "")
+				w.put(walgPrefix+"/wal_005/"+segName(1, 5)+".json", "{}", t0)
+			}, segName(1, 5), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWalgRepo(t)
+			tc.store(w)
+			segment, _ := parseWalgSegment(tc.segment)
+			store := newWalgStore(w.client(t), w.spec(walgPrefix, aretev1alpha1.BackupFormatWalg))
+			got, err := store.deletedByRetention(t.Context(), segment)
+			if err != nil || got != tc.want {
+				t.Errorf("got %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// Retention runs between the choice of the sample and its retrieval.
+func TestReconcile_SampledSegmentIsDeleted(t *testing.T) {
+	now := time.Now()
+	// start returns a repository whose sampled retrieval has just started.
+	start := func(t *testing.T) (*lifecycle, walgRepo) {
+		br := e2Only("sample", now.Add(-time.Hour))
+		br.Spec.Format, br.Spec.S3.Prefix = aretev1alpha1.BackupFormatWalg, walgPrefix
+		br.Spec.SampledRetrievalInterval = &metav1.Duration{Duration: 6 * time.Hour}
+		br.Spec.SampledRetrievalObjects = new(int32(10))
+		br.Status.ObservedLocation = repositoryLocation(br.Spec)
+		l := startLifecycle(t, br)
+		w := walgRepo{l.s3, t}
+		w.backup(1, 5, 7, now.Add(-3*time.Hour), "")
+		w.backup(1, 20, 21, now.Add(-2*time.Hour), "")
+		w.wal(1, 5, 25, now.Add(-2*time.Hour))
+		l.reconcile()
+		return l, w
+	}
+	failed := func(n uint64) string {
+		s := segName(1, n)
+		return "fetching " + s + "\nWAL segment " + s + ": not fetched, wal-g says: Archive '" + s + "' does not exist."
+	}
+	retention := func(w walgRepo) {
+		w.remove(walgPrefix + "/basebackups_005/base_" + segName(1, 5))
+		for n := uint64(5); n < 20; n++ {
+			w.remove(walgPrefix + "/wal_005/" + segName(1, n))
+		}
+	}
+
+	t.Run("by retention", func(t *testing.T) {
+		l, w := start(t)
+		retention(w)
+		l.finish(labelLevelE3, 1, failed(9))
+		br := l.reconcile()
+		c := find(br, aretev1alpha1.ConditionSampledIntegrityValid)
+		wantCond(t, c, metav1.ConditionUnknown, aretev1alpha1.ReasonSampledSegmentDeleted)
+		if !strings.Contains(c.Message, segName(1, 9)) {
+			t.Errorf("message = %q", c.Message)
+		}
+		l.pass(61 * time.Minute)
+		l.reconcile()
+		if s := e3Samples(t, l.r); len(s) == 0 || slices.Contains(s, segName(1, 9)) {
+			t.Errorf("the next sample = %v", s)
+		}
+	})
+
+	t.Run("although a base backup needs it", func(t *testing.T) {
+		l, w := start(t)
+		w.remove(walgPrefix + "/wal_005/" + segName(1, 9))
+		l.finish(labelLevelE3, 1, failed(9))
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
+			metav1.ConditionFalse, aretev1alpha1.ReasonSampledIntegrityFailed)
+	})
+
+	t.Run("the store cannot be asked for a moment", func(t *testing.T) {
+		l, w := start(t)
+		retention(w)
+		l.finish(labelLevelE3, 1, failed(9))
+		l.s3.listErr[walgPrefix+"/wal_005/"+segName(1, 9)] = "AccessDenied"
+		if br := l.reconcile(); br.Status.VerifiedLastSampledRetrievalAt != nil {
+			t.Error("a result was recorded that is not certain")
+		}
+		delete(l.s3.listErr, walgPrefix+"/wal_005/"+segName(1, 9))
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonSampledSegmentDeleted)
+	})
 }

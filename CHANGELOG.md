@@ -186,6 +186,9 @@ of the GitHub release.
   the Job. It used to fail the Job and report the repository as invalid.
 - A finished validation is counted once in `arete_validation_runs_total`. It was
   counted twice when the next reconcile still saw the status from before.
+- A sampled retrieval (E3) of a wal-g repository no longer rejects it because
+  retention deleted a sampled WAL segment that no base backup needs. The run gives
+  no answer (`SampledSegmentDeleted`) and the next one draws a new sample.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
 

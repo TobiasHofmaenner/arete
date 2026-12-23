@@ -310,7 +310,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	// Validation Jobs (E2 to E4).
-	e2, e3, e4 := r.runValidations(ctx, &br, probe, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
+	e2, e3, e4 := r.runValidations(ctx, &br, creds, probe, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
 
 	// Honor the force annotation in status once every forced level
 	// has produced a verified-after-force result. This is a strict
@@ -412,7 +412,7 @@ func (r *BackupRepositoryReconciler) writeStatus(
 // from. force2 to force4 say which levels the force annotations ask for,
 // forceTS is the time in arete.io/force-revalidate.
 func (r *BackupRepositoryReconciler) runValidations(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, p probeResult, list listFunc,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, p probeResult, list listFunc,
 	forceTS time.Time, force2, force3, force4 bool,
 ) (e2 e2Outcome, e3 levelOutcome, e4 e4Outcome) {
 	log := logf.FromContext(ctx)
@@ -433,7 +433,7 @@ func (r *BackupRepositoryReconciler) runValidations(
 	}
 	outcomes := []*levelOutcome{&e2.levelOutcome, &e3, &e4.levelOutcome}
 	for i, l := range validationLevels(br) {
-		r.explainRejection(br, p.Reachable, l, outcomes[i])
+		r.explainRejection(ctx, br, creds, p.Reachable, l, outcomes[i])
 		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
 			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
 		}

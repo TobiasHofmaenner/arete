@@ -484,6 +484,10 @@ const (
 	// reports ReasonS3Unreachable.
 	ReasonRepositoryLocked = "RepositoryLocked"
 
+	// ReasonSampledSegmentDeleted: retention deleted a WAL segment between the
+	// choice of the sample and its retrieval (E3 of wal-g only).
+	ReasonSampledSegmentDeleted = "SampledSegmentDeleted"
+
 	// ReasonValidationPending: an earlier attempt gave no answer and a new
 	// run is in progress.
 	ReasonValidationPending = "ValidationPending"
