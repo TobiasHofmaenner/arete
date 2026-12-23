@@ -4,7 +4,9 @@
 
 Please report vulnerabilities privately:
 [open a draft advisory](https://github.com/TobiasHofmaenner/arete/security/advisories/new)
-("Report a vulnerability" on the Security tab). Do not open a public issue.
+("Report a vulnerability" on the "Security and quality" tab). Do not describe the
+vulnerability in a public issue. If GitHub does not offer you that form, open an
+issue that only asks for a private contact, without any details.
 
 A report is most useful with the version, the relevant part of the
 `BackupRepository` and the steps to reproduce. Remove credentials and bucket
