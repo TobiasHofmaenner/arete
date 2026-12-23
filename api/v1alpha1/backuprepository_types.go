@@ -678,12 +678,10 @@ type BackupRepositoryStatus struct {
 
 	// lastForceRevalidatedAt records the value of the
 	// `arete.io/force-revalidate` annotation that was most recently
-	// honored. The controller compares the annotation timestamp against
-	// this field on each reconcile: when annotation > status, the
-	// E2/E3 cooldown is bypassed for this cycle and the field is
-	// updated. Lets operators trigger an immediate re-run after a
-	// repository transition (fresh prefix, just-landed first backup)
-	// without waiting for the next natural interval.
+	// honored. While the annotation is newer than this field, E2 and then E3
+	// (if enabled) are due whatever their interval says, and go first in the
+	// queue for validation Jobs. They still need a free slot and a store that
+	// can be reached. The field is updated when both have finished.
 	// +optional
 	LastForceRevalidatedAt *metav1.Time `json:"lastForceRevalidatedAt,omitempty"`
 
@@ -698,8 +696,8 @@ type BackupRepositoryStatus struct {
 }
 
 // AnnotationForceRevalidate is the BackupRepository annotation that
-// triggers an out-of-band re-run of E2 (and E3 if enabled), bypassing
-// the per-level cooldown. Value MUST be an RFC3339 timestamp; the
+// asks for a run of E2 (and then E3 if enabled) whatever their interval
+// says (see status.lastForceRevalidatedAt). Value MUST be an RFC3339 timestamp; the
 // controller honors it once and records it in
 // status.lastForceRevalidatedAt so the same value doesn't loop.
 const AnnotationForceRevalidate = "arete.io/force-revalidate"

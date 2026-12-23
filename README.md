@@ -399,13 +399,15 @@ The chart also installs the ClusterRoles `backuprepository-*-role` and `backupre
 
 ### `arete.io/force-revalidate`
 
-Annotate a `BackupRepository` with an RFC3339 timestamp to bypass the per-level cooldown for a single cycle:
+Annotate a `BackupRepository` with an RFC3339 timestamp to validate it once without waiting for the intervals:
 
 ```bash
 kubectl annotate br my-repo arete.io/force-revalidate=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 ```
 
-The next reconcile spawns E2 (and E3 if enabled) immediately and records the value in `status.lastForceRevalidatedAt`, so the same annotation won't loop. Useful when the repository state changed in a way arete can't observe — e.g., a fresh prefix that just received its first backup, or after pre-existing validators failed against an empty pre-init prefix.
+This makes E2 due, and E3 if it is enabled, whatever their interval says. They run one after the other, E2 first, and go first in the queue for [validation Jobs](#validation-jobs). They still wait for a free slot, for another validation of the same repository, and for a store that can be reached; an E3 of a wal-g repository may also wait for a [full listing](#full-listings). For wal-g the [completeness check](#what-the-wal-g-checks-prove) is repeated as well, on the next probe or when its turn comes.
+
+When all Jobs have finished, the value is recorded in `status.lastForceRevalidatedAt`, so the same annotation starts nothing again. Use it after a change that arete cannot notice by itself, for example a repair of the repository.
 
 ### `arete.io/force-e4`
 
