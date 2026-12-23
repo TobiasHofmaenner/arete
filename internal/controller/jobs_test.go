@@ -453,6 +453,67 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 	}
 }
 
+// A tool that ends because the volume is full exits like one that found the
+// repository damaged. The script looks at the volume, before it empties it.
+func TestE4Script_FullVolume(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh available")
+	}
+	// Both stand-ins leave a file, and the volume is full as long as it exists.
+	tools := map[aretev1alpha1.BackupFormat]string{
+		aretev1alpha1.BackupFormatWalg: "echo restored > \"$2/PG_VERSION\"",
+		aretev1alpha1.BackupFormatRestic: "[ \"$4\" = --with-cache ] || exit 9\n" +
+			"echo index > \"$RESTIC_CACHE_DIR/index\"",
+	}
+	const df = `#!/bin/sh
+free=$FREE_BEFORE
+for f in "$W_DIR/extract/PG_VERSION" "$W_DIR/cache/index"; do [ -e "$f" ] && free=$FREE_AFTER; done
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/x 1000000 1 $free 1% $W_DIR"
+`
+	cases := map[string]struct {
+		toolRC, freeAfter string
+		want              int
+	}{
+		"failed, full":            {"1", "0", e4VolumeFull},
+		"failed, almost full":     {"1", "65535", e4VolumeFull},
+		"failed, room left":       {"1", "65536", 1},
+		"failed, df says nothing": {"1", "", 1},
+		"succeeded, full":         {"0", "0", 0},
+	}
+	for format, tool := range tools {
+		for name, tc := range cases {
+			t.Run(string(format)+" "+name, func(t *testing.T) {
+				work, bin := t.TempDir(), t.TempDir()
+				binary := map[aretev1alpha1.BackupFormat]string{
+					aretev1alpha1.BackupFormatWalg: "wal-g", aretev1alpha1.BackupFormatRestic: "restic"}[format]
+				for file, content := range map[string]string{
+					binary: "#!/bin/sh\n" + tool + "\nexit " + tc.toolRC + "\n", "df": df,
+				} {
+					if err := os.WriteFile(filepath.Join(bin, file), []byte(content), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				script, err := e4Script(format, work)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(sh, "-c", script)
+				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"),
+					"W_DIR="+work, "FREE_BEFORE=1000000", "FREE_AFTER="+tc.freeAfter)
+				out, _ := cmd.CombinedOutput()
+				if got := cmd.ProcessState.ExitCode(); got != tc.want {
+					t.Fatalf("exit code %d, want %d\n%s", got, tc.want, out)
+				}
+				if stats := parseE4Stats(string(out)); stats == nil || stats.FailedObjects != int64(min(tc.want, 1)) {
+					t.Errorf("stats = %+v\n%s", stats, out)
+				}
+			})
+		}
+	}
+}
+
 // TestRepositoryControllerOptions pins two settings that decide whether every
 // repository is probed on schedule. With controller-runtime's default
 // priority queue and a single worker, repositories listed at start-up were

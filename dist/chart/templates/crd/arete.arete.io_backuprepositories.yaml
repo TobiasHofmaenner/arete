@@ -205,12 +205,21 @@ spec:
                 - type: integer
                 - type: string
                 description: |-
-                  fullRetrievalPVCSize is the size of the volume of an E4 Job. Sized for
-                  the largest single object only (per-chunk delete keeps steady-state
-                  usage at one object's worth, regardless of repo size).
-                  Required for E4 to spawn — whether triggered by fullRetrievalInterval
+                  fullRetrievalPVCSize is the size of the volume of an E4 Job. arete does
+                  not limit it.
+
+                  wal-g: the whole database is restored to it. It needs at least the
+                  uncompressed size of the data directory, plus room for its growth.
+
+                  restic: it holds a cache with the index, the snapshots and the directory
+                  metadata of the repository. File contents are read, but not stored.
+
+                  When the volume is full, the validator fails without having judged the
+                  repository, and the condition says so (reason ValidatorVolumeFull).
+
+                  Required for E4 to spawn, whether triggered by fullRetrievalInterval
                   or by the arete.io/force-e4 annotation. Loud error at spawn time if
-                  E4 is requested but this is unset. Bounded to [1Gi, 100Gi].
+                  E4 is requested but this is unset.
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
               fullRetrievalStorageClass:

@@ -132,6 +132,8 @@ of the GitHub release.
   full retrieval with an interval: after a day) instead of after a whole
   interval. The pause doubles while there is no good result, up to the interval.
   A full retrieval without `fullRetrievalInterval` is never repeated.
+- A full retrieval that fails while its volume is full gives no answer
+  (`ValidatorVolumeFull`). It was reported as `False`.
 - No validation Job is started while the probe cannot reach the store. The run
   waits with the reason `S3Unreachable`.
 - When the spec points at another repository, the results of the old one are
@@ -197,6 +199,9 @@ of the GitHub release.
   backup had been rejected. The condition is now `Unknown` with the reason
   `ValidationResultLost`. The annotation is removed only after the started run was
   recorded in the status.
+- The documentation of `fullRetrievalPVCSize` claimed that the size of the
+  largest object is enough, and named limits that do not exist. wal-g restores
+  the whole database to the volume.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
 

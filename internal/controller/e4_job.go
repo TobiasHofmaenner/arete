@@ -231,6 +231,18 @@ func (r *BackupRepositoryReconciler) e4CommandArgsEnv(
 // e4WorkDir is where the E4 Job's work volume is mounted.
 const e4WorkDir = "/work"
 
+// e4VolumeFull is the exit code of an E4 script whose tool failed while the
+// work volume was full. Neither tool has an exit code of its own for that, and
+// neither uses this one. It is the number of the error ENOSPC.
+const e4VolumeFull = 28
+
+// e4CheckVolume replaces the exit code in $RC when the tool failed and less
+// than 64 MiB are free on the work volume. It has to run before anything is
+// deleted there. A write fails as soon as the rest is smaller than what is
+// written, so the volume does not have to be full to the last block.
+var e4CheckVolume = "FREE=$(df -Pk \"$W\" 2>/dev/null | awk 'NR==2 {print $4}'); " +
+	"if [ $RC -ne 0 ] && [ \"${FREE:-65536}\" -lt 65536 ]; then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
+
 // e4Script returns the shell script an E4 Job runs. workDir is a parameter
 // so tests can run the script outside a pod.
 //
@@ -251,6 +263,7 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 			"mkdir -p \"$W/extract\"; " +
 			"START=$(date +%s); " +
 			"RC=0; wal-g backup-fetch \"$W/extract\" LATEST >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			e4CheckVolume +
 			"tail -10 \"$W/arete-e4.log\"; " +
 			"END=$(date +%s); " +
 			"DURATION=$((END - START)); " +
@@ -280,6 +293,11 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// treatment as E2/E3; E4 is on-demand and the operator can wait
 		// out a VolSync mover holding the lock. See jobActiveDeadline
 		// for the wall-clock upper bound.
+		//
+		// --with-cache: check uses the cache directory itself instead of a
+		// temporary one that it deletes on exit, which would hide that the
+		// volume was full. The directory is empty at the start, so nothing is
+		// taken from an older cache.
 		return "set -e; " +
 			"W='" + workDir + "'; " +
 			"rm -rf \"$W/cache\"; " +
@@ -287,7 +305,8 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 			"export RESTIC_CACHE_DIR=\"$W/cache\"; " +
 			"RX_BEFORE=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +
 			"START=$(date +%s); " +
-			"RC=0; restic --retry-lock 15m check --read-data >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			"RC=0; restic --retry-lock 15m check --with-cache --read-data >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			e4CheckVolume +
 			"tail -10 \"$W/arete-e4.log\"; " +
 			"END=$(date +%s); " +
 			"RX_AFTER=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +

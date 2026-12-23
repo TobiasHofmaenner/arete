@@ -26,7 +26,7 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 | **E1** | Existence: bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`. Separately, an inventory of the repository (object count + total bytes + oldest/newest) | Probe: trivial (a few small LISTs). Inventory: one LIST request per 1000 objects, see [Full listings](#full-listings) | Always on (`probeInterval`; inventory: `metadataValidationInterval`) |
 | **E2** | Metadata validation: the format's own validator accepts the repository (`wal-g backup-list`, `restic check`). For wal-g also completeness: every file of the newest base backup exists, and the WAL behind it has no gap ([details](#what-the-wal-g-checks-prove)) | Low (small reads) | Always on (`metadataValidationInterval`) |
 | **E3** | Sampled retrieval — random subset of objects fully downloaded, decrypted, and verified. **Bounded by fixed object count, not percent**, so cost stays scale-invariant | Bandwidth: bounded by `sampledRetrievalObjects` | Opt-in (`sampledRetrievalInterval`) |
-| **E4** | Full retrieval: full restore-grade read written to a volume of a customer-specified StorageClass, throughput measured. Doubles as RTO performance baseline | Bandwidth: 100% of repo | Opt-in (`fullRetrievalInterval`) |
+| **E4** | Full retrieval: full restore-grade read written to a volume of a customer-specified StorageClass, throughput measured. Doubles as RTO performance baseline | Bandwidth: the whole repository (restic), or the newest base backup without WAL (wal-g) | Opt-in (`fullRetrievalInterval`) |
 
 Beyond per-level validation, arete:
 
@@ -90,13 +90,14 @@ For each validation level there are two times: when the last run finished, whate
 | `ValidatorPodMissing` | The Job exists but has no pod (quota, admission, missing service account) |
 | `ValidatorPodUnschedulable`, `ValidatorImagePullFailed`, `ValidatorConfigError`, `ValidatorVolumeUnavailable`, `ValidatorPodNotStarted` | The pod exists but the validator did not start |
 | `ValidationDeadlineExceeded`, `ValidatorOutOfMemory`, `ValidationInterrupted` | The validator was stopped before it could answer |
+| `ValidatorVolumeFull` | The volume of a full retrieval was full when the validator failed: raise `fullRetrievalPVCSize` |
 | `RepositoryLocked` | restic gave up because another process held a lock on the repository (exit code 11) |
 | `S3Unreachable` | The validator failed while arete's own probe could not reach the store either |
 | `SampledSegmentDeleted` | Retention deleted a WAL segment after E3 had chosen it, and no base backup needs it |
 | `ValidationResultLost` | A full retrieval was started, and its Job was gone before arete read the result |
 | `ValidationPending` | A new run is in progress after an attempt without an answer |
 
-**What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, when a probe during or right after the run could not reach the store, and when retention deleted a sampled WAL segment before it was fetched (arete looks at the store itself: a missing segment that a base backup still needs is a rejection). Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
+**What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, when the volume of a full retrieval was full (less than 64 MiB free) when it failed, when a probe during or right after the run could not reach the store, and when retention deleted a sampled WAL segment before it was fetched (arete looks at the store itself: a missing segment that a base backup still needs is a rejection). Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
 
 **Repeats.** A run that did not end with a good result is repeated before the interval is over: E2 and E3 after an hour, a scheduled E4 after a day. That corrects a `False` with a passing cause and confirms a real one. As long as the level has no good result, the pause doubles from run to run, up to the interval. While the last good result is still valid, a run started by hand that gave no answer does not bring the next scheduled run forward. Without `fullRetrievalInterval` a full retrieval is never repeated by itself.
 
@@ -206,9 +207,9 @@ spec:
   metadataValidationInterval: 6h        # E2 (required)
   sampledRetrievalInterval: 6h          # E3 (optional)
   sampledRetrievalObjects: 10           # E3 sample size, scale-invariant
-  fullRetrievalInterval: 7d             # E4 (optional)
+  fullRetrievalInterval: 168h           # E4 (optional)
   fullRetrievalStorageClass: ceph-bdr   # E4 PVC class (required iff E4 enabled)
-  fullRetrievalPVCSize: 10Gi            # E4 PVC size (required iff E4 enabled)
+  fullRetrievalPVCSize: 100Gi           # E4 PVC size (required iff E4 enabled); wal-g restores the whole database to it
 
   # SLO knobs
   maxBackupLag: 25h
@@ -358,9 +359,11 @@ The alert `AreteValidationWaiting` fires when a run has waited for its turn for 
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 
-**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), runs out of space on its volume (E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
+
+arete does not limit `fullRetrievalPVCSize`. For wal-g the volume must hold the restored database: at least the uncompressed size of its data directory, plus room for growth. `status.claimedLatestBackup.uncompressedSizeBytes` is a first estimate if the newest base backup is a full one and not a delta backup. For restic the volume holds only a cache with the index, the snapshots and the directory metadata, because file contents are read but not stored.
 
 **Pod security.** The pods meet the `restricted` Pod Security Standard. They also have a read-only root file system (`/tmp` is an `emptyDir`) and no service account token.
 

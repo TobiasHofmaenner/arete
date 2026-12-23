@@ -230,12 +230,21 @@ type BackupRepositorySpec struct {
 	// +kubebuilder:validation:MinLength=1
 	FullRetrievalStorageClass *string `json:"fullRetrievalStorageClass,omitempty"`
 
-	// fullRetrievalPVCSize is the size of the volume of an E4 Job. Sized for
-	// the largest single object only (per-chunk delete keeps steady-state
-	// usage at one object's worth, regardless of repo size).
-	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
+	// fullRetrievalPVCSize is the size of the volume of an E4 Job. arete does
+	// not limit it.
+	//
+	// wal-g: the whole database is restored to it. It needs at least the
+	// uncompressed size of the data directory, plus room for its growth.
+	//
+	// restic: it holds a cache with the index, the snapshots and the directory
+	// metadata of the repository. File contents are read, but not stored.
+	//
+	// When the volume is full, the validator fails without having judged the
+	// repository, and the condition says so (reason ValidatorVolumeFull).
+	//
+	// Required for E4 to spawn, whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
-	// E4 is requested but this is unset. Bounded to [1Gi, 100Gi].
+	// E4 is requested but this is unset.
 	// +optional
 	FullRetrievalPVCSize *resource.Quantity `json:"fullRetrievalPVCSize,omitempty"`
 
@@ -477,6 +486,10 @@ const (
 	ReasonValidationDeadlineExceeded = "ValidationDeadlineExceeded"
 	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
 	ReasonValidationInterrupted      = "ValidationInterrupted"
+
+	// ReasonValidatorVolumeFull: the volume of a full retrieval
+	// (spec.fullRetrievalPVCSize) was full when the validator failed.
+	ReasonValidatorVolumeFull = "ValidatorVolumeFull"
 
 	// ReasonValidationResultLost: a full retrieval was started, and its Job was
 	// gone before arete read the result. The run may have rejected the

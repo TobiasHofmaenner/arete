@@ -300,6 +300,10 @@ func explainFailedJob(
 		return started(aretev1alpha1.ReasonRepositoryLocked, fmt.Sprintf(
 			"restic could not lock the repository, because another process held a lock until restic gave up "+
 				"(exit code %d)", ended.ExitCode))
+	case ended.ExitCode == e4VolumeFull && job.Labels[labelLevel] == labelLevelE4:
+		return started(aretev1alpha1.ReasonValidatorVolumeFull,
+			"the volume of the full retrieval was full when the validator failed, which does not mean that the "+
+				"backups are damaged; raise spec.fullRetrievalPVCSize")
 	}
 	return failedJob{rejected: true, started: true}
 }

@@ -96,6 +96,8 @@ func TestExplainFailedJob(t *testing.T) {
 		backoff  = batchv1.JobReasonBackoffLimitExceeded
 		deadline = batchv1.JobReasonDeadlineExceeded
 	)
+	fullRetrieval := jobFailedBecause(backoff)
+	fullRetrieval.Labels[labelLevel] = labelLevelE4
 	cases := []struct {
 		name     string
 		job      *batchv1.Job
@@ -116,6 +118,11 @@ func TestExplainFailedJob(t *testing.T) {
 			started: true, reason: aretev1alpha1.ReasonRepositoryLocked, contains: "exit code 11"},
 		{name: "wal-g gives 11 no meaning", job: jobFailedBecause(backoff), pod: exit(11, "Error"),
 			format: aretev1alpha1.BackupFormatWalg, rejected: true, started: true},
+		{name: "E4: the volume is full", job: fullRetrieval, pod: exit(28, "Error"),
+			format: aretev1alpha1.BackupFormatWalg, started: true,
+			reason: aretev1alpha1.ReasonValidatorVolumeFull, contains: "fullRetrievalPVCSize"},
+		{name: "the other levels give 28 no meaning", job: jobFailedBecause(backoff), pod: exit(28, "Error"),
+			rejected: true, started: true},
 		{name: "out of memory", job: jobFailedBecause(backoff), pod: exit(137, "OOMKilled"),
 			started: true, reason: aretev1alpha1.ReasonValidatorOutOfMemory},
 		{name: "killed by a signal", job: jobFailedBecause(backoff), pod: exit(137, "Error"),
