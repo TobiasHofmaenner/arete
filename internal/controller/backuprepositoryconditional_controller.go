@@ -92,6 +92,11 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	if err := r.Get(ctx, req.NamespacedName, &brc); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if !brc.DeletionTimestamp.IsZero() {
+		// Its child is being deleted with it. Applying the manifest now would
+		// create the child again.
+		return ctrl.Result{}, nil
+	}
 
 	patch := client.MergeFrom(brc.DeepCopy())
 	brc.Status.ObservedGeneration = brc.Generation

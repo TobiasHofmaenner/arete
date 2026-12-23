@@ -143,6 +143,8 @@ of the GitHub release.
   needs a current status of the location in the spec, asks the store again right
   before it applies the manifest, and otherwise waits with the reason
   `RepositoryUnproven`.
+- A `BackupRepositoryConditional` that is being deleted no longer applies its
+  manifest again while Kubernetes deletes the object it created.
 - A listing that was cut off between two pages counted as complete, with a
   number of objects that was too small, down to zero.
 - An inventory of zero objects is checked again on every probe, so a repository

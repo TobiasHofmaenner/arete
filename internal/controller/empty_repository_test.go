@@ -596,6 +596,28 @@ func TestEmpty_RecreatedObjects(t *testing.T) {
 		}
 	})
 
+	t.Run("BackupRepositoryConditional, being deleted together with its child", func(t *testing.T) {
+		l := startEmpty(t, "recreated")
+		l.reconcile()
+		c := l.declare("db", time.Minute, func(brc *aretev1alpha1.BackupRepositoryConditional) {
+			brc.Finalizers = []string{metav1.FinalizerDeleteDependents}
+		})
+		brc := c.decide()
+		for _, o := range []client.Object{
+			brc, // stays until its child is gone
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: jobTestNamespace, Name: "db-" + whenEmpty}},
+		} {
+			if err := l.r.Delete(ctx, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.reconcileOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.applied(); got != "" {
+			t.Fatalf("applied %q again", got)
+		}
+	})
 }
 
 // The namespace of a tenant is deleted and created again. The repository was
