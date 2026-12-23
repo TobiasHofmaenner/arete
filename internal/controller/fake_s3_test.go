@@ -62,6 +62,12 @@ type fakeS3 struct {
 	objectLock string
 	encryption string
 
+	// deleted holds what a versioned bucket keeps of deleted objects.
+	deleted []fakeVersion
+	// versions says how listings of object versions are answered: "" (they are
+	// listed), versionsIgnored, or an S3 error code to return instead.
+	versions string
+
 	// recursiveLists counts the full walks of a prefix: listings without a
 	// delimiter, each counted once however many pages it takes. Requests for
 	// a single key are not walks.
@@ -194,6 +200,7 @@ var s3StatusByCode = map[string]int{
 	"NoSuchKey":                   http.StatusNotFound,
 	s3CodeObjectLockNotConfigured: http.StatusNotFound,
 	s3CodeEncryptionNotConfigured: http.StatusNotFound,
+	"NotImplemented":              http.StatusNotImplemented,
 }
 
 func writeS3Error(w http.ResponseWriter, code string) {
@@ -242,6 +249,8 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			`<ServerSideEncryptionConfiguration><Rule><ApplyServerSideEncryptionByDefault>`+
 				`<SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>`+
 				`</ServerSideEncryptionConfiguration>`)
+	case key == "" && q.Has("versions"):
+		f.serveVersions(w, q)
 	case key == "" && q.Get("list-type") == "2":
 		f.serveList(w, q)
 	case key != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):

@@ -58,6 +58,8 @@ of the GitHub release.
   influences no condition, because an idle database archives nothing.
 - `arete_validation_runs_total` counts runs that were stopped before they gave
   an answer as `result="incomplete"`. They were counted as `failure`.
+- `status.observedBackupLocation` of a `BackupRepositoryConditional`: the
+  repository in which it last saw a finished backup.
 
 ### Changed
 
@@ -121,9 +123,26 @@ of the GitHub release.
   that was good has expired or cannot be renewed, with the reason
   `RepositoryUnproven`. It chose `whenDegraded` before. It also waits while the
   newest wal-g base backup has not been checked for completeness.
+- A `BackupRepositoryConditional` applies `whenEmpty` only if the repository was
+  found empty after the object was created. If the last probe was before that,
+  it waits for the next one, which takes up to one `probeInterval`.
+- A `BackupRepositoryConditional` refuses `whenEmpty`, with the reason
+  `RepositoryNotNew`, if the repository is empty but held data before: it saw a
+  finished backup there earlier, or the bucket still has versions or delete
+  markers of deleted objects. To start from scratch, point the
+  `BackupRepository` at an unused prefix. The second check needs the permission
+  `s3:ListBucketVersions`. Without it `whenEmpty` is applied as before, and the
+  message of `Decided` says that deleted backups were not looked for.
 
 ### Fixed
 
+- A `BackupRepositoryConditional` could apply `whenEmpty`, and so initialise an
+  empty database, although backups existed: when the status of the
+  `BackupRepository` was out of date because the store or the credentials were
+  not available, or described the location before a change of the spec. It now
+  needs a current status of the location in the spec, asks the store again right
+  before it applies the manifest, and otherwise waits with the reason
+  `RepositoryUnproven`.
 - A listing that was cut off between two pages counted as complete, with a
   number of objects that was too small, down to zero.
 - An inventory of zero objects is checked again on every probe, so a repository

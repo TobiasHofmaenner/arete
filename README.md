@@ -251,15 +251,37 @@ status:
 ```
 
 State derivation:
-- **`empty`** — no successful backup recorded AND `observedInventory.objectCount == 0` (catches fresh tenants unambiguously)
-- **`healthy`** — BR's `Healthy` rollup condition is True
-- **`degraded`** — anything else (broken, in-flight, never-validated)
+- **`empty`**: the repository is new and holds nothing, see [When a repository counts as empty](#when-a-repository-counts-as-empty)
+- **`healthy`**: BR's `Healthy` rollup condition is True
+- **`degraded`**: anything else (broken, in-flight, never-validated)
 
 If a repository was proven good but that result expired, could not be renewed, or belongs to another location, or if the newest base backup has not been checked for completeness yet, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until a validation gives an answer. A decision made earlier stays as it is.
 
 Stickiness comes for free from the *target system's* immutability rules — e.g., cnpg's `bootstrap.*` field is immutable after Cluster creation, so a state flip after first materialization can't silently flip the bootstrap mode. Surfaced as `ChildApplied=False reason=ImmutableFieldRejected`.
 
 A `BackupRepository` may have zero, one, or many BRCs pointing at it. Repos without any consumer still get continuous validation.
+
+#### When a repository counts as empty
+
+Initialising an empty database although backups exist cannot be undone, so `whenEmpty` needs more than a status that shows no backup and no objects. Each time before the manifest is applied, all of this has to hold:
+
+1. **The status is a current proof.** It describes the location in the current spec (`observedLocation`, `observedGeneration`), the last probe reached the store, and the inventory of zero objects is younger than three `probeInterval`s and not older than the `BackupRepositoryConditional`.
+2. **The repository held no backup before**, as far as arete knows: `status.observedBackupLocation` of the `BackupRepositoryConditional` records the repository in which it last saw a finished backup.
+3. **The store confirms it.** arete lists the prefix again, and then the object versions under it. In a versioned bucket, older versions and delete markers show that something was deleted.
+4. **Neither object has changed** since, according to the API server.
+
+Otherwise nothing is applied, an object applied earlier is left alone, and the message of `Decided` names the cause:
+
+| Reason | Meaning |
+|---|---|
+| `RepositoryUnproven` | One of the points is open: the repository was not probed yet, the store did not answer, or it holds objects that arete has not read yet. arete tries again after every probe |
+| `RepositoryNotNew` | The repository is empty but held data before. Restore its content, or point the `BackupRepository` at an unused prefix to start from scratch |
+
+If a decision was made earlier, `RepositoryUnproven` does not take it back: `Decided` stays True, and the message says that the decision is preserved.
+
+A new repository needs no help. It is initialised after its first probe, or after the second if the first one ran before the `BackupRepositoryConditional` existed.
+
+Listing object versions needs the permission `s3:ListBucketVersions` on the bucket. If the credentials lack it, or the store does not support the request, arete cannot tell a wiped prefix from an unused one. It then applies `whenEmpty` and says in the message of `Decided` that it did not check for deleted backups, because it would otherwise block every new repository there. Initialising does not remove deleted backups from a versioned bucket; they stay until a lifecycle rule expires them. Grant the permission to have them noticed in time.
 
 ### Authoring variants with Kustomize
 
@@ -332,6 +354,8 @@ The alert `AreteValidationWaiting` fires when a run has waited for its turn for 
 ## Permissions
 
 The controller's ClusterRole is generated from the code and holds only what the code uses. It can create Jobs, but not change or delete them, and it cannot create or delete its own custom resources. It may patch a `BackupRepository`, which it does only to remove the `arete.io/force-e4` annotation. Reading Secrets is needed for the credentials. Their content is read when needed and not cached: the controller keeps only their namespace and name in memory. It emits Events, and it reads those of a validation Job and its pod, because some reasons why a validator does not start appear nowhere else.
+
+In the store, the credentials need permission to list the prefix and to read its objects. `s3:ListBucketVersions` is recommended for repositories that drive a `BackupRepositoryConditional`, see [When a repository counts as empty](#when-a-repository-counts-as-empty).
 
 `BackupRepositoryConditional` applies manifests of any kind, which needs additional rights. The chart adds one cluster-wide rule per entry in `backupRepositoryConditional.childResourceTargets`. Anyone who may create a `BackupRepositoryConditional` and a ConfigMap in a namespace can have the controller create objects of these kinds in that namespace, so list only the kinds you use.
 

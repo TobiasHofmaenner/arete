@@ -79,7 +79,7 @@ func startLifecycle(t *testing.T, br *aretev1alpha1.BackupRepository, objs ...cl
 		return io.NopCloser(strings.NewReader(l.logs)), nil
 	}
 	l.r.Client = fake.NewClientBuilder().WithScheme(l.r.Scheme).
-		WithStatusSubresource(&aretev1alpha1.BackupRepository{}).
+		WithStatusSubresource(&aretev1alpha1.BackupRepository{}, &aretev1alpha1.BackupRepositoryConditional{}).
 		WithObjects(append(objs, br, creds)...).
 		WithIndex(&corev1.Event{}, "involvedObject.uid", func(o client.Object) []string {
 			return []string{string(o.(*corev1.Event).InvolvedObject.UID)}

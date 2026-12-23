@@ -42,10 +42,17 @@ type BackupRepositoryConditionalSpec struct {
 	// +optional
 	WhenHealthy *VariantSpec `json:"whenHealthy,omitempty"`
 
-	// whenEmpty is the variant materialized when the BR has no successful
-	// backups recorded (claimedLastSuccessfulBackup is nil OR
-	// observedInventory.objectCount == 0). Typical use: an initdb-mode
-	// fresh-bootstrap manifest.
+	// whenEmpty is the variant materialized when the repository is new and
+	// empty. Typical use: an initdb-mode fresh-bootstrap manifest. Because
+	// that cannot be undone, it is applied only when all of this holds:
+	//   - the status of the BackupRepository says so (no backup, no objects),
+	//     is current, describes the location in the current spec and is not
+	//     older than this object,
+	//   - the store, asked again right before the manifest is applied, holds
+	//     no object under the prefix, and no deleted one either as far as the
+	//     credentials may list object versions,
+	//   - this object has not seen a backup in that repository before.
+	// Otherwise nothing is applied, and the Decided condition says why.
 	// If nil, no resource is applied in this state.
 	// +optional
 	WhenEmpty *VariantSpec `json:"whenEmpty,omitempty"`
@@ -157,6 +164,13 @@ type BackupRepositoryConditionalStatus struct {
 	// +optional
 	AppliedRef *AppliedResourceRef `json:"appliedRef,omitempty"`
 
+	// observedBackupLocation is the repository in which a finished backup was
+	// last seen: format, endpoint, bucket and prefix, as in the
+	// BackupRepository's status.observedLocation. If that repository is empty
+	// later, its backups were deleted, and whenEmpty is not applied.
+	// +optional
+	ObservedBackupLocation string `json:"observedBackupLocation,omitempty"`
+
 	// observedGeneration is the .metadata.generation this status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -187,11 +201,19 @@ const (
 	BRConditionalReasonOK                  = "OK"
 	BRConditionalReasonRepositoryNotFound  = "RepositoryNotFound"
 	BRConditionalReasonNoVariantForState   = "NoVariantForState"
-	BRConditionalReasonRepositoryUnproven  = "RepositoryUnproven"
 	BRConditionalReasonManifestSourceMiss  = "ManifestSourceMissing"
 	BRConditionalReasonManifestParseFailed = "ManifestParseFailed"
 	BRConditionalReasonApplyFailed         = "ApplyFailed"
 	BRConditionalReasonImmutableConflict   = "ImmutableFieldRejected"
+
+	// RepositoryUnproven: arete has no current proof of the state the
+	// repository seems to be in. It looks again on every probe.
+	BRConditionalReasonRepositoryUnproven = "RepositoryUnproven"
+
+	// RepositoryNotNew: the repository is empty now but held data before, so
+	// whenEmpty is refused. This stays until the data is back or the
+	// BackupRepository points at another prefix.
+	BRConditionalReasonRepositoryNotNew = "RepositoryNotNew"
 )
 
 // +kubebuilder:object:root=true

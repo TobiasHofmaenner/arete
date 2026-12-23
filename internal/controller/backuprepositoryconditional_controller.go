@@ -60,6 +60,9 @@ const (
 type BackupRepositoryConditionalReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// APIReader reads from the API server, past the cache. When nil, Client is
+	// used. See confirmEmpty.
+	APIReader client.Reader
 }
 
 // finalizers update: as for BackupRepository, needed to set an owner reference
@@ -114,8 +117,18 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		aretev1alpha1.BRConditionalBackupRepositoryFound, metav1.ConditionTrue,
 		aretev1alpha1.BRConditionalReasonOK, fmt.Sprintf("resolved %q", br.Name))
 
-	// 2. Derive state and pick variant.
+	if backupSeen(&br) {
+		brc.Status.ObservedBackupLocation = br.Status.ObservedLocation
+	}
+
+	// 2. Derive state and pick variant. "Empty" counts only with a current
+	// proof, because it leads to an initialisation that cannot be undone.
 	state := deriveBRState(&br)
+	if state == brStateEmpty {
+		if refused := emptyRefusedByStatus(&brc, &br, time.Now()); refused != nil {
+			return ctrl.Result{}, r.refuseEmpty(ctx, &brc, patch, refused)
+		}
+	}
 	brc.Status.ObservedRepositoryState = string(state)
 
 	// Preserve last decision through transient observability gaps.
@@ -233,7 +246,17 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 	}
 
-	// 7. Server-side apply with a stable field manager. Force=true so
+	// 7. The last look before the point of no return, on every apply: the
+	//    child may have been deleted since an earlier one.
+	note := ""
+	if state == brStateEmpty {
+		var refused *emptyRefusal
+		if note, refused = r.confirmEmpty(ctx, &brc, &br); refused != nil {
+			return ctrl.Result{}, r.refuseEmpty(ctx, &brc, patch, refused)
+		}
+	}
+
+	// 8. Server-side apply with a stable field manager. Force=true so
 	//    re-reconciles after a manifest edit overwrite previous fields
 	//    owned by us. The ApplyConfigurationFromUnstructured helper
 	//    converts our parsed unstructured.Unstructured into the typed
@@ -263,7 +286,7 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 	}
 
-	// 8. Success — record decision + applied-ref.
+	// 9. Success: record decision + applied-ref.
 	now := metav1.Now()
 	brc.Status.Decided = slot
 	brc.Status.DecidedAt = &now
@@ -280,7 +303,7 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	r.setBRConditionalCondition(&brc,
 		aretev1alpha1.BRConditionalDecided, metav1.ConditionTrue,
 		aretev1alpha1.BRConditionalReasonOK,
-		fmt.Sprintf("variant %q applied for state %q", slot, state))
+		fmt.Sprintf("variant %q applied for state %q%s", slot, state, note))
 
 	return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 }
@@ -300,6 +323,9 @@ const (
 // freshly-created repo with zero objects routes to whenEmpty rather
 // than whenDegraded (which it would technically be — Healthy=Unknown
 // because no E2 has run yet).
+//
+// "Empty" is only what the status says. Whether it may be acted on is decided
+// in empty_repository.go.
 func deriveBRState(br *aretev1alpha1.BackupRepository) brState {
 	// Empty: no successful backup AND no objects yet. Catches the
 	// fresh-tenant scenario unambiguously.
@@ -325,12 +351,15 @@ func isHealthyUnknown(br *aretev1alpha1.BackupRepository) bool {
 	return c != nil && c.Status == metav1.ConditionUnknown
 }
 
+// slotHealthy is the slot name of whenHealthy, as recorded in status.decided.
+const slotHealthy = "whenHealthy"
+
 // pickVariant returns the variant slot matching the state, plus the
 // slot's name (for status reporting).
 func pickVariant(spec aretev1alpha1.BackupRepositoryConditionalSpec, state brState) (*aretev1alpha1.VariantSpec, string) {
 	switch state {
 	case brStateHealthy:
-		return spec.WhenHealthy, "whenHealthy"
+		return spec.WhenHealthy, slotHealthy
 	case brStateEmpty:
 		return spec.WhenEmpty, "whenEmpty"
 	case brStateDegraded:
