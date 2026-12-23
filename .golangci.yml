@@ -1,6 +1,8 @@
 version: "2"
 run:
   allow-parallel-runners: true
+  build-tags:
+    - e2e
 linters:
   default: none
   enable:
@@ -10,6 +12,7 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
+    - gosec
     - govet
     - ineffassign
     - lll
@@ -32,9 +35,16 @@ linters:
       rules:
         - name: comment-spacings
         - name: import-shadowing
+    gosec:
+      excludes:
+        # Random numbers only choose which segments a sampled retrieval reads.
+        - G404
     modernize:
       disable:
         - omitzero
+        # Struct literals with promoted fields (Go 1.27). ObjectMeta: metav1.ObjectMeta{...}
+        # is the established form in Kubernetes code.
+        - embedlit
   exclusions:
     generated: lax
     rules:
@@ -45,6 +55,10 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # Tests start stub binaries and carry made-up credentials.
+      - linters:
+          - gosec
+        path: (_test\.go|^test/)
       # Tests repeat literals on purpose: each case should read on its own.
       - linters:
           - goconst
@@ -53,6 +67,10 @@ linters:
       - third_party$
       - builtin$
       - examples$
+issues:
+  # Report everything. The defaults hide all but the first few findings of a kind.
+  max-issues-per-linter: 0
+  max-same-issues: 0
 formatters:
   enable:
     - gofmt
