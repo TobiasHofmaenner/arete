@@ -218,6 +218,8 @@ of the GitHub release.
 - Built with Go 1.27.5, which fixes five vulnerabilities in the standard library
   that arete can reach: GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051
   and GO-2026-7052.
+- Built with `github.com/klauspost/compress` 1.20.2, which fixes CVE-2026-116591.
+  arete does not reach the affected code.
 
 ## [0.5.38] - 2026-11-25
 
