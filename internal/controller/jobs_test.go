@@ -238,10 +238,11 @@ func TestProcessE4_FailedRunWithoutStatsIsRecorded(t *testing.T) {
 	failed := finishedJob("e4-failed", labelLevelE4, br, now.Add(-2*time.Minute), false)
 	r := jobTestReconciler(t, failed)
 
-	// No pod logs are available, so there is no STATS line to parse.
+	// The pod is gone, so there is no STATS line to parse and nothing that
+	// says whether the validator rejected the backup.
 	out := r.processE4(context.Background(), br, false, true)
-	if out.completedResult == nil || out.completedResult.Status != metav1.ConditionFalse {
-		t.Fatalf("expected a False result, got %+v", out.completedResult)
+	if out.completedResult == nil || out.completedResult.Status != metav1.ConditionUnknown {
+		t.Fatalf("expected an Unknown result, got %+v", out.completedResult)
 	}
 	if out.stats == nil || out.stats.CompletedAt.IsZero() {
 		t.Fatal("a failed run without statistics must still be recorded, or it is re-read and re-run forever")

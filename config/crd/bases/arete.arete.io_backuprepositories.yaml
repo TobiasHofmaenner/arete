@@ -629,6 +629,12 @@ spec:
                 description: lastProbedAt is when the most recent E1 probe completed.
                 format: date-time
                 type: string
+              locationChangedAt:
+                description: |-
+                  locationChangedAt is when arete last noticed that the spec points at a
+                  different repository than before. Unset if that never happened.
+                format: date-time
+                type: string
               observedGeneration:
                 description: observedGeneration is the .metadata.generation last reconciled.
                 format: int64
@@ -700,19 +706,41 @@ spec:
                 description: |-
                   observedLocation identifies the repository this status describes: the
                   format, endpoint, bucket and prefix, in a normalised form. When the spec
-                  points somewhere else, the inventory of the old location is removed.
+                  points somewhere else, arete drops the results of the old location.
                 type: string
               verifiedLastSampledRetrievalAt:
                 description: |-
-                  verifiedLastSampledRetrievalAt is when the most recent E3 sampled
-                  retrieval Job completed (success or failure — separate condition
-                  SampledIntegrityValid carries the outcome).
+                  verifiedLastSampledRetrievalAt is when the most recent E3 run finished,
+                  whatever its outcome. The SampledIntegrityValid condition carries the
+                  outcome. For "when was this last proven good" read
+                  verifiedLastSuccessfulSampledRetrievalAt.
+                format: date-time
+                type: string
+              verifiedLastSuccessfulFullRetrievalAt:
+                description: |-
+                  verifiedLastSuccessfulFullRetrievalAt is when the most recent E4 run that
+                  retrieved the whole backup finished. A failed run does not change it;
+                  lastFullRetrieval describes the most recent run, whatever its outcome.
+                format: date-time
+                type: string
+              verifiedLastSuccessfulSampledRetrievalAt:
+                description: |-
+                  verifiedLastSuccessfulSampledRetrievalAt is when the most recent E3 run
+                  that read every sampled object finished. A failed run does not change it.
+                format: date-time
+                type: string
+              verifiedLastSuccessfulValidationAt:
+                description: |-
+                  verifiedLastSuccessfulValidationAt is when the most recent E2 run that
+                  found the metadata valid finished. A failed run does not change it.
                 format: date-time
                 type: string
               verifiedLastValidationAt:
                 description: |-
-                  verifiedLastValidationAt is when the most recent successful E2 run
-                  completed.
+                  verifiedLastValidationAt is when the most recent E2 run finished,
+                  whatever its outcome. The MetadataValid condition carries the outcome.
+                  For "when was this last proven good" read
+                  verifiedLastSuccessfulValidationAt.
                 format: date-time
                 type: string
             type: object

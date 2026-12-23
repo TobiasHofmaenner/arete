@@ -1,0 +1,414 @@
+/*
+Copyright 2026 Tobias Hofmaenner.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
+)
+
+// This file decides what the condition of a validation level (E2 to E4) says.
+//
+//   - True: the validator proved the repository good, and that proof is not
+//     older than the level's interval allows.
+//   - False: the validator ran and rejected the repository. This stays until
+//     a later run accepts it; age or a run that could not start does not turn
+//     "known bad" into "unknown".
+//   - Unknown: arete has no current answer. The reason says why.
+
+// validationLevel is one validation level of one repository: which condition
+// it owns, how often it runs and when it last did.
+type validationLevel struct {
+	name      string // e2, e3 or e4, as in the Job label and in metrics
+	condition string
+	interval  *metav1.Duration // nil: runs only when started by hand
+	deadline  time.Duration    // of the level's Job
+
+	lastRun     *metav1.Time // whatever the outcome
+	lastSuccess *metav1.Time
+}
+
+func e2Level(br *aretev1alpha1.BackupRepository) validationLevel {
+	return validationLevel{
+		name: labelLevelE2, condition: aretev1alpha1.ConditionMetadataValid,
+		interval: &br.Spec.MetadataValidationInterval, deadline: jobActiveDeadline,
+		lastRun:     br.Status.VerifiedLastValidationAt,
+		lastSuccess: br.Status.VerifiedLastSuccessfulValidationAt,
+	}
+}
+
+func e3Level(br *aretev1alpha1.BackupRepository) validationLevel {
+	return validationLevel{
+		name: labelLevelE3, condition: aretev1alpha1.ConditionSampledIntegrityValid,
+		interval: br.Spec.SampledRetrievalInterval, deadline: jobActiveDeadline,
+		lastRun:     br.Status.VerifiedLastSampledRetrievalAt,
+		lastSuccess: br.Status.VerifiedLastSuccessfulSampledRetrievalAt,
+	}
+}
+
+func e4Level(br *aretev1alpha1.BackupRepository) validationLevel {
+	l := validationLevel{
+		name: labelLevelE4, condition: aretev1alpha1.ConditionFullRetrievalCompleted,
+		interval: br.Spec.FullRetrievalInterval, deadline: e4ActiveDeadline,
+		lastSuccess: br.Status.VerifiedLastSuccessfulFullRetrievalAt,
+	}
+	if br.Status.LastFullRetrieval != nil {
+		l.lastRun = &br.Status.LastFullRetrieval.CompletedAt
+	}
+	return l
+}
+
+func validationLevels(br *aretev1alpha1.BackupRepository) []validationLevel {
+	return []validationLevel{e2Level(br), e3Level(br), e4Level(br)}
+}
+
+// lastRunSucceeded reports whether the most recent run proved the repository
+// good.
+func (l validationLevel) lastRunSucceeded() bool {
+	return l.lastRun != nil && l.lastSuccess != nil && !l.lastSuccess.Before(l.lastRun)
+}
+
+// acceptedWait is how long a due validation may wait for its turn before that
+// counts as a problem. The alert AreteValidationWaiting fires after the same
+// time, so whoever operates arete hears of the queue before results expire.
+const acceptedWait = 2 * time.Hour
+
+// validUntil returns when the last good result expires. ok is false when
+// there is none, or when the level has no interval (E4 started by hand),
+// because then nobody promised a newer one.
+//
+// The allowance is what a healthy arete can need at most: the interval, one
+// probe interval until the due run is noticed, the wait for its turn, and the
+// run itself.
+func (l validationLevel) validUntil(probeInterval time.Duration) (until time.Time, ok bool) {
+	if l.interval == nil || l.lastSuccess == nil {
+		return time.Time{}, false
+	}
+	allowance := l.interval.Duration + probeInterval + acceptedWait + l.deadline
+	return l.lastSuccess.Add(allowance), true
+}
+
+// proven says when the repository was last proven good at this level.
+func (l validationLevel) proven() string {
+	if l.lastSuccess == nil {
+		return "never proven good at this location"
+	}
+	return "last proven good at " + stamp(l.lastSuccess.Time)
+}
+
+// recorded rebuilds the level's condition from the recorded times, for when
+// the condition itself was replaced by one that no longer applies.
+func (l validationLevel) recorded() *metav1.Condition {
+	switch {
+	case l.lastRun == nil:
+		return nil
+	case l.lastRunSucceeded():
+		return condTrue(aretev1alpha1.ReasonProbeSucceeded, "validation succeeded at "+stamp(l.lastSuccess.Time))
+	default:
+		return condUnknown(aretev1alpha1.ReasonValidationInterrupted,
+			fmt.Sprintf("the last run (%s) gave no result; %s", stamp(l.lastRun.Time), l.proven()))
+	}
+}
+
+// stamp formats a time for a condition message. Messages carry points in
+// time, never ages: an age would change the message on every probe.
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// levelOutcome is what one reconcile learned about a validation level.
+type levelOutcome struct {
+	// jobActive: a Job of this level is in progress.
+	jobActive bool
+	// running: its validator has started.
+	running bool
+	// recheckAfter: look again after this time (0: no wish).
+	recheckAfter time.Duration
+
+	// completedResult is the result of a run that finished since the last
+	// reconcile, nil if there is none. Unknown means the validator started but
+	// was stopped before it could give an answer.
+	completedResult *metav1.Condition
+	completedAt     *time.Time
+
+	// notRun says why a wanted run could not start; nil if it did, if none is
+	// wanted, or if it only waits for its turn. Always Unknown.
+	notRun *metav1.Condition
+
+	// wait is set while a run is due and has not started, for any reason.
+	wait *validationWait
+
+	// idle: arete looked, and no run is due, requested or in progress.
+	idle bool
+}
+
+// recordRun writes the times of a finished run to the level's status fields.
+func recordRun(lastRun, lastSuccess **metav1.Time, out levelOutcome) {
+	if out.completedResult == nil {
+		return
+	}
+	at := metav1.NewTime(*out.completedAt)
+	*lastRun = &at
+	recordSuccess(lastSuccess, out)
+}
+
+func recordSuccess(lastSuccess **metav1.Time, out levelOutcome) {
+	if out.completedResult != nil && out.completedResult.Status == metav1.ConditionTrue {
+		at := metav1.NewTime(*out.completedAt)
+		*lastSuccess = &at
+	}
+}
+
+// adoptSuccessTimes fills the verifiedLastSuccessful* fields of a status
+// written by a version of arete that did not have them: a condition that is
+// True describes the most recent run, so that run succeeded.
+func adoptSuccessTimes(br *aretev1alpha1.BackupRepository) {
+	st := &br.Status
+	for _, l := range validationLevels(br) {
+		if l.lastSuccess != nil || l.lastRun == nil ||
+			!apimeta.IsStatusConditionTrue(st.Conditions, l.condition) {
+			continue
+		}
+		at := l.lastRun.DeepCopy()
+		switch l.name {
+		case labelLevelE2:
+			st.VerifiedLastSuccessfulValidationAt = at
+		case labelLevelE3:
+			st.VerifiedLastSuccessfulSampledRetrievalAt = at
+		case labelLevelE4:
+			st.VerifiedLastSuccessfulFullRetrievalAt = at
+		}
+	}
+}
+
+// noJobReasons are the reasons for which no validation Job exists: once none
+// is wanted any more, they no longer apply.
+var noJobReasons = map[string]bool{
+	aretev1alpha1.ReasonLocationChanged:       true,
+	aretev1alpha1.ReasonValidatorImageMissing: true,
+	aretev1alpha1.ReasonValidationSetupFailed: true,
+	aretev1alpha1.ReasonValidationJobRefused:  true,
+	aretev1alpha1.ReasonFormatNotImplemented:  true,
+}
+
+// notStartedReasons are the reasons for which a Job exists but its validator
+// has not started.
+var notStartedReasons = map[string]bool{
+	aretev1alpha1.ReasonValidatorPodMissing:        true,
+	aretev1alpha1.ReasonValidatorPodUnschedulable:  true,
+	aretev1alpha1.ReasonValidatorImagePullFailed:   true,
+	aretev1alpha1.ReasonValidatorConfigError:       true,
+	aretev1alpha1.ReasonValidatorVolumeUnavailable: true,
+	aretev1alpha1.ReasonValidatorPodNotStarted:     true,
+}
+
+// settleLevel returns the condition of a level after this reconcile, or nil
+// if there has been no result and no failed attempt yet. l must describe the
+// status after recordRun.
+func settleLevel(
+	br *aretev1alpha1.BackupRepository, l validationLevel, out levelOutcome, now time.Time,
+) *metav1.Condition {
+	current := preservedCondition(br, l.condition)
+	if current != nil && current.Status == metav1.ConditionTrue && l.lastRun == nil {
+		current = nil // good, but nothing says since when
+	}
+
+	switch {
+	case out.completedResult != nil:
+		current = replaceResult(current, out.completedResult)
+	case out.notRun != nil:
+		current = replaceResult(current, out.notRun)
+	case current == nil:
+		return nil
+	case current.Reason == aretev1alpha1.ReasonValidationOverdue:
+		// Derived from the times below; it may no longer hold, for example
+		// after the interval was raised.
+		if c := l.recorded(); c != nil {
+			current = c
+		}
+	case out.idle && noJobReasons[current.Reason]:
+		current = l.recorded()
+	case out.jobActive && current.Reason != aretev1alpha1.ReasonLocationChanged && noJobReasons[current.Reason],
+		out.running && notStartedReasons[current.Reason]:
+		current = condUnknown(aretev1alpha1.ReasonValidationPending,
+			"a validation run is in progress after an earlier attempt gave no result; "+l.proven())
+	case out.running && notStartedReasons[attemptReason(current)]:
+		// Rejected before, and the note about the attempt that did not start
+		// no longer applies.
+		current.Message, _, _ = strings.Cut(current.Message, noAnswerNote)
+	}
+
+	if current != nil && current.Status == metav1.ConditionTrue {
+		if until, ok := l.validUntil(br.Spec.ProbeInterval.Duration); ok && now.After(until) {
+			return condUnknown(aretev1alpha1.ReasonValidationOverdue, fmt.Sprintf(
+				"%s; the result expired at %s because no newer run (interval %s) has finished%s",
+				l.proven(), stamp(until), l.interval.Duration, out.wait.note()))
+		}
+	}
+	return current
+}
+
+// noAnswerNote separates a rejection from the note that a later run gave no
+// answer.
+const noAnswerNote = "; a later run gave no result: "
+
+// replaceResult returns the condition after next arrived. A repository the
+// validator rejected stays rejected until a validator accepts it: a later run
+// that gave no answer is added to the message, it does not replace the
+// verdict.
+func replaceResult(current, next *metav1.Condition) *metav1.Condition {
+	if current == nil || current.Status != metav1.ConditionFalse || next.Status != metav1.ConditionUnknown {
+		return next
+	}
+	verdict, _, _ := strings.Cut(current.Message, noAnswerNote)
+	kept := *current
+	kept.Message = verdict + noAnswerNote + next.Reason + ": " + next.Message
+	return &kept
+}
+
+// attemptReason returns the reason for which the latest attempt gave no
+// answer according to a level's condition, or "" if it gave one.
+func attemptReason(c *metav1.Condition) string {
+	switch {
+	case c == nil:
+		return ""
+	case c.Status == metav1.ConditionUnknown:
+		return c.Reason
+	case c.Status == metav1.ConditionFalse:
+		_, note, _ := strings.Cut(c.Message, noAnswerNote)
+		reason, _, _ := strings.Cut(note, ":")
+		return reason
+	}
+	return ""
+}
+
+// provenResultLapsed reports whether arete cannot vouch for the repository
+// only because a result that used to be good is too old, could not be
+// renewed, or belongs to another location. The most recent answer of the
+// validator, if there is one at this location, was not a rejection.
+func provenResultLapsed(br *aretev1alpha1.BackupRepository) bool {
+	for _, l := range validationLevels(br) {
+		if apimeta.IsStatusConditionPresentAndEqual(br.Status.Conditions, l.condition, metav1.ConditionUnknown) &&
+			(l.lastRunSucceeded() || (l.lastRun == nil && br.Status.LocationChangedAt != nil)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasResults reports whether st holds anything learned about a repository.
+func hasResults(st *aretev1alpha1.BackupRepositoryStatus) bool {
+	return len(st.Conditions) > 0 || st.VerifiedLastValidationAt != nil ||
+		st.VerifiedLastSampledRetrievalAt != nil || st.LastFullRetrieval != nil
+}
+
+// discardObsoleteResults removes from br.Status, in memory, the results that
+// say nothing about the repository as it is now. When that is because the
+// location changed, it returns a description of the change, otherwise "".
+func discardObsoleteResults(br *aretev1alpha1.BackupRepository, now time.Time) (locationChange string) {
+	st := &br.Status
+	location := repositoryLocation(br.Spec)
+	switch {
+	case !hasResults(st):
+		return ""
+	case st.ObservedLocation == location,
+		// Written by a version that did not record the location, and the spec
+		// has not been touched since: the results belong to this location.
+		st.ObservedLocation == "" && st.ObservedGeneration == br.Generation:
+		discardFutureResults(br, now)
+		return ""
+	case st.ObservedLocation == "":
+		locationChange = "the spec changed since the last results were recorded, " +
+			"and they do not say which location they belong to; it is " + location + " now"
+	default:
+		locationChange = fmt.Sprintf("the location changed from %s to %s", st.ObservedLocation, location)
+	}
+	discardLocation(br, locationChange, now)
+	return locationChange
+}
+
+// discardLocation drops everything learned about the previous location.
+//
+// claimedLastSuccessfulBackup is the exception. It is replaced as soon as the
+// new location was read (and BackupCurrent is Unknown until then), but it is
+// not cleared before that: a repository with no known backup and an empty
+// listing counts as empty, and "could not read the new location" must not
+// end there.
+func discardLocation(br *aretev1alpha1.BackupRepository, note string, now time.Time) {
+	st := &br.Status
+	at := metav1.NewTime(now)
+	st.ObservedLocation = repositoryLocation(br.Spec)
+	st.LocationChangedAt = &at
+	st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt = nil, nil
+	st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = nil, nil
+	st.LastFullRetrieval, st.VerifiedLastSuccessfulFullRetrievalAt = nil, nil
+	st.ClaimedLatestBackup, st.DetectedFormat, st.DetectedVersion = nil, "", ""
+	st.ObservedInventory, st.ObservedGrowth = nil, nil
+
+	if br.Spec.FullRetrievalInterval == nil {
+		// Nobody asked for E4 at the new location, so it is not missing.
+		removeCondition(&st.Conditions, aretev1alpha1.ConditionFullRetrievalCompleted)
+	}
+	unvalidated := condUnknown(aretev1alpha1.ReasonLocationChanged, fmt.Sprintf(
+		"not validated yet: %s (noticed at %s), and the results of the old location were dropped",
+		note, stamp(now)))
+	for i := range st.Conditions {
+		unvalidated.ObservedGeneration = br.Generation
+		setCondition(&st.Conditions, st.Conditions[i].Type, unvalidated)
+	}
+}
+
+// discardFutureResults handles a clock that was set back: a recorded time in
+// the future would never become due again, and a new result would look older
+// than the recorded one and be ignored.
+func discardFutureResults(br *aretev1alpha1.BackupRepository, now time.Time) {
+	st := &br.Status
+	inFuture := func(t *metav1.Time) bool { return t != nil && forceTimestampInFuture(t.Time, now) }
+	forget := func(t **metav1.Time) {
+		if inFuture(*t) {
+			*t = nil
+		}
+	}
+
+	for _, l := range []validationLevel{e2Level(br), e3Level(br)} {
+		if inFuture(l.lastRun) && apimeta.IsStatusConditionTrue(st.Conditions, l.condition) {
+			setCondition(&st.Conditions, l.condition, condUnknown(aretev1alpha1.ReasonValidationOverdue, fmt.Sprintf(
+				"the last result is recorded at %s, which is in the future: the clock was changed, "+
+					"so its age is not known; validating again", stamp(l.lastRun.Time))))
+		}
+	}
+	forget(&st.VerifiedLastValidationAt)
+	forget(&st.VerifiedLastSuccessfulValidationAt)
+	forget(&st.VerifiedLastSampledRetrievalAt)
+	forget(&st.VerifiedLastSuccessfulSampledRetrievalAt)
+	forget(&st.LastForceRevalidatedAt)
+	forget(&st.LastForcedE4At)
+
+	// E4 may have been started by hand, and nothing would repeat it. Count
+	// its age from now instead of dropping the result.
+	if e4 := e4Level(br); inFuture(e4.lastRun) {
+		st.LastFullRetrieval.CompletedAt = metav1.NewTime(now)
+		if e4.lastRunSucceeded() {
+			st.VerifiedLastSuccessfulFullRetrievalAt = st.LastFullRetrieval.CompletedAt.DeepCopy()
+		}
+	}
+	forget(&st.VerifiedLastSuccessfulFullRetrievalAt)
+}

@@ -32,6 +32,19 @@ of the GitHub release.
 - Metric `arete_validation_waiting_since_timestamp_seconds` and alert
   `AreteValidationWaiting`: a validation is due and has not started, since when
   and why.
+- `status.verifiedLastSuccessfulValidationAt`,
+  `verifiedLastSuccessfulSampledRetrievalAt` and
+  `verifiedLastSuccessfulFullRetrievalAt`: when each level last proved the
+  repository good. The existing `verifiedLast*` fields hold the last run,
+  whatever its outcome.
+- `status.locationChangedAt`: when the spec last began to point at another
+  repository.
+- Kubernetes Events when health or a validation level changes, and when the
+  location changes.
+- Metric `arete_validation_valid_until_timestamp_seconds`: when the last good
+  result of a level expires.
+- `arete_validation_runs_total` counts runs that were stopped before they gave
+  an answer as `result="incomplete"`. They were counted as `failure`.
 
 ### Changed
 
@@ -74,6 +87,23 @@ of the GitHub release.
   dynamically.
 - Validator pods have a read-only root file system with an `emptyDir` at `/tmp`,
   and no service account token.
+- A good validation result expires when no newer one arrives within the interval
+  of its level, the probe interval, two hours in the queue and the deadline of
+  the Job. The condition, and with it `Healthy`, becomes `Unknown` with the
+  reason `ValidationOverdue`. A full retrieval without an interval does not
+  expire.
+- A validation that cannot start turns its condition to `Unknown` with the cause:
+  the Job was refused, or its pod did not start within ten minutes. It was only
+  logged.
+- `False` on `MetadataValid`, `SampledIntegrityValid` and
+  `FullRetrievalCompleted` always means that the validator ran and rejected the
+  repository.
+- When the spec points at another repository, the results of the old one are
+  dropped and validation starts again. The upgrade keeps the results, unless the
+  spec was changed while no controller was running.
+- A `BackupRepositoryConditional` that has not decided yet waits while a result
+  that was good has expired or cannot be renewed, with the reason
+  `RepositoryUnproven`. It chose `whenDegraded` before.
 
 ### Fixed
 
@@ -83,9 +113,13 @@ of the GitHub release.
   that has received data no longer counts as empty until the next inventory.
 - A validator pod that is evicted or drained is replaced within the deadline of
   the Job. It used to fail the Job and report the repository as invalid.
+- A missing credentials Secret now also reaches `arete_condition_state`. The
+  metric kept its last value.
 
 ### Security
 
+- Values of Secrets and other credentials are removed from validator output and
+  messages of the API server before these reach conditions, events or logs.
 - The manager's role is reduced to the requests it makes. It can no longer
   create or delete arete's own custom resources or delete Jobs, and leader
   election no longer has access to ConfigMaps.

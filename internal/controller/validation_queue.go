@@ -190,39 +190,50 @@ func (q *validationQueue) front(n int) []string {
 // slotCountTimeout bounds the one API call made while the queue is locked.
 const slotCountTimeout = 15 * time.Second
 
-// startValidation starts a validation that is due, or says why it has to wait.
+// startValidation starts a validation that is due, or records in out why it has
+// not started.
 //
 // allowed is false while another validation of the same repository runs or
 // comes first. create builds and submits the Job. It runs outside the queue's
 // lock, because a sampled retrieval may have to list the repository first. The
 // slot is claimed before that, so that no repository is listed in vain. While
 // it is listed the slot counts as used; only one is listed at a time.
+//
+// A run that waits for its turn leaves the level's condition as it is: the
+// last result stays until it expires. A run that cannot start (out.notRun)
+// makes it Unknown at once.
 func (r *BackupRepositoryReconciler) startValidation(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, level string, since time.Time, allowed bool,
-	create func() error,
-) (started bool, wait *validationWait) {
-	log := logf.FromContext(ctx).WithValues("level", level)
+	ctx context.Context, br *aretev1alpha1.BackupRepository, l validationLevel, since time.Time, allowed bool,
+	out *levelOutcome, create func() error,
+) {
+	log := logf.FromContext(ctx).WithValues("level", l.name)
 	if !allowed {
-		return false, &validationWait{since: since, reason: waitRepositoryBusy,
+		out.wait = &validationWait{since: since, reason: waitRepositoryBusy,
 			detail: "another validation of this repository runs or comes first"}
+		return
 	}
-	if wait := r.claimSlot(ctx, br, since); wait != nil {
-		log.Info("Validation is due but has to wait",
-			"dueSince", since, "reason", wait.reason, "detail", wait.detail)
-		return false, wait
+	if out.wait = r.claimSlot(ctx, br, since); out.wait == nil {
+		defer r.queue.started(br.UID)
+		err := create()
+		switch {
+		case err == nil:
+			out.jobActive = true
+			out.recheckAfter = podStartGrace
+			log.Info("Started validation Job", "format", br.Spec.Format, "dueSince", since)
+			return
+		case errors.Is(err, errNoSample):
+			out.wait = &validationWait{since: since, reason: waitListingPending, detail: err.Error()}
+		default:
+			out.notRun = r.noAnswerCondition(ctx, br, l, whyNoJob(err))
+			out.wait = &validationWait{since: since, reason: waitStartFailed, detail: out.notRun.Reason}
+			// Log the cleaned message, not err: it can quote foreign text.
+			log.Error(nil, "Could not start validation Job",
+				"reason", out.notRun.Reason, "message", out.notRun.Message)
+			return
+		}
 	}
-	defer r.queue.started(br.UID)
-
-	if err := create(); errors.Is(err, errNoSample) {
-		log.Info("Validation is due but has to wait",
-			"dueSince", since, "reason", waitListingPending, "detail", err.Error())
-		return false, &validationWait{since: since, reason: waitListingPending, detail: err.Error()}
-	} else if err != nil {
-		log.Error(err, "Could not start validation Job")
-		return false, &validationWait{since: since, reason: waitStartFailed, detail: err.Error()}
-	}
-	log.Info("Started validation Job", "format", br.Spec.Format, "dueSince", since)
-	return true, nil
+	log.Info("Validation is due but has to wait",
+		"dueSince", since, "reason", out.wait.reason, "detail", out.wait.detail)
 }
 
 // claimSlot reserves one of the cluster-wide validation slots for br. It
@@ -289,7 +300,9 @@ func (r *BackupRepositoryReconciler) maxConcurrentValidations() int {
 	return r.MaxConcurrentValidations
 }
 
-// liveReader reads from the API server where one is configured.
+// liveReader returns the client that reads from the API server, not from the
+// cache. It is used where the cache may be behind (a Job created a moment ago)
+// or should not hold the objects at all (events).
 func (r *BackupRepositoryReconciler) liveReader() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
@@ -360,26 +373,32 @@ func jobHoldsSlot(j *batchv1.Job) bool {
 
 // waitingSince returns when a run that has to start now became due.
 //
-// last is the end of the previous run of the level and condType the condition
-// the level reports. For a level that never ran, the condition's transition
-// time is used: it was set to Unknown when the level was enabled. The start
-// time of the controller is never used, so a restart does not reset the wait.
-// forcedAt is the time in the annotation when the run was asked for by hand
-// and is not due by its schedule.
+// last is the end of the previous run of the level. For a level that never
+// ran, the transition time of its condition is used: it was set to Unknown
+// when the level was enabled. A level that was Unknown already when the
+// location changed is due since that change. The start time of the controller
+// is never used, so a restart does not reset the wait. forcedAt is the time in
+// the annotation when the run was asked for by hand and is not due by its
+// schedule.
 func waitingSince(
-	br *aretev1alpha1.BackupRepository, last *metav1.Time, interval time.Duration,
-	condType string, forcedAt, now time.Time,
+	br *aretev1alpha1.BackupRepository, l validationLevel, last *metav1.Time, forcedAt, now time.Time,
 ) time.Time {
 	if last != nil {
-		if due := last.Add(interval); !due.After(now) {
-			return due
+		if l.interval != nil {
+			if due := last.Add(l.interval.Duration); !due.After(now) {
+				return due
+			}
 		}
 		return forcedAt
 	}
-	if c := apimeta.FindStatusCondition(br.Status.Conditions, condType); c != nil {
-		return c.LastTransitionTime.Time
+	since := now
+	if c := apimeta.FindStatusCondition(br.Status.Conditions, l.condition); c != nil {
+		since = c.LastTransitionTime.Time
 	}
-	return now
+	if moved := br.Status.LocationChangedAt; moved != nil && moved.After(since) {
+		since = moved.Time
+	}
+	return since
 }
 
 // publishWaits exports, per level, since when and why a due validation has
@@ -403,21 +422,19 @@ func publishWaits(br *aretev1alpha1.BackupRepository, waits map[string]*validati
 // wait must be as visible as any other.
 func waitsForCredentials(br *aretev1alpha1.BackupRepository, now time.Time, cause error) map[string]*validationWait {
 	waits := map[string]*validationWait{}
-	add := func(level string, last *metav1.Time, interval time.Duration, condType string) {
-		waits[level] = &validationWait{
-			since:  waitingSince(br, last, interval, condType, now, now),
-			reason: waitCredentialsUnavailable,
-			detail: cause.Error(),
+	due := map[string]bool{
+		labelLevelE2: shouldSpawnE2(br, e2Level(br).lastRun, now),
+		labelLevelE3: shouldSpawnE3(br, e3Level(br).lastRun, now),
+		labelLevelE4: shouldSpawnE4(br, e4Level(br).lastRun, now),
+	}
+	for _, l := range validationLevels(br) {
+		if due[l.name] {
+			waits[l.name] = &validationWait{
+				since:  waitingSince(br, l, l.lastRun, now, now),
+				reason: waitCredentialsUnavailable,
+				detail: cause.Error(),
+			}
 		}
-	}
-	if last := br.Status.VerifiedLastValidationAt; shouldSpawnE2(br, last, now) {
-		add(labelLevelE2, last, br.Spec.MetadataValidationInterval.Duration, aretev1alpha1.ConditionMetadataValid)
-	}
-	if last := br.Status.VerifiedLastSampledRetrievalAt; shouldSpawnE3(br, last, now) {
-		add(labelLevelE3, last, br.Spec.SampledRetrievalInterval.Duration, aretev1alpha1.ConditionSampledIntegrityValid)
-	}
-	if last := lastFullRetrievalAt(br); shouldSpawnE4(br, last, now) {
-		add(labelLevelE4, last, br.Spec.FullRetrievalInterval.Duration, aretev1alpha1.ConditionFullRetrievalCompleted)
 	}
 	return waits
 }

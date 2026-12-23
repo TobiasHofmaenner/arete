@@ -312,6 +312,10 @@ func (in *BackupRepositoryStatus) DeepCopyInto(out *BackupRepositoryStatus) {
 		in, out := &in.ClaimedLastSuccessfulBackup, &out.ClaimedLastSuccessfulBackup
 		*out = (*in).DeepCopy()
 	}
+	if in.LocationChangedAt != nil {
+		in, out := &in.LocationChangedAt, &out.LocationChangedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.ObservedInventory != nil {
 		in, out := &in.ObservedInventory, &out.ObservedInventory
 		*out = new(InventoryStatus)
@@ -326,8 +330,20 @@ func (in *BackupRepositoryStatus) DeepCopyInto(out *BackupRepositoryStatus) {
 		in, out := &in.VerifiedLastValidationAt, &out.VerifiedLastValidationAt
 		*out = (*in).DeepCopy()
 	}
+	if in.VerifiedLastSuccessfulValidationAt != nil {
+		in, out := &in.VerifiedLastSuccessfulValidationAt, &out.VerifiedLastSuccessfulValidationAt
+		*out = (*in).DeepCopy()
+	}
 	if in.VerifiedLastSampledRetrievalAt != nil {
 		in, out := &in.VerifiedLastSampledRetrievalAt, &out.VerifiedLastSampledRetrievalAt
+		*out = (*in).DeepCopy()
+	}
+	if in.VerifiedLastSuccessfulSampledRetrievalAt != nil {
+		in, out := &in.VerifiedLastSuccessfulSampledRetrievalAt, &out.VerifiedLastSuccessfulSampledRetrievalAt
+		*out = (*in).DeepCopy()
+	}
+	if in.VerifiedLastSuccessfulFullRetrievalAt != nil {
+		in, out := &in.VerifiedLastSuccessfulFullRetrievalAt, &out.VerifiedLastSuccessfulFullRetrievalAt
 		*out = (*in).DeepCopy()
 	}
 	if in.LastFullRetrieval != nil {

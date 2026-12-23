@@ -84,30 +84,38 @@ const fakeS3Bucket = "backups"
 
 func newFakeS3(t testing.TB) *fakeS3 {
 	t.Helper()
+	f := newUnstartedFakeS3(t)
+	f.srv.Start()
+	return f
+}
+
+// newFakeS3TLS is newFakeS3 with an https:// endpoint, which the CRD requires
+// and a repository needs to become Healthy. The minio client trusts the
+// certificate through SSL_CERT_FILE, so the test cannot run in parallel with
+// others.
+func newFakeS3TLS(t testing.TB) *fakeS3 {
+	t.Helper()
+	f := newUnstartedFakeS3(t)
+	f.srv.StartTLS()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
+	if err := os.WriteFile(ca, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", ca)
+	return f
+}
+
+func newUnstartedFakeS3(t testing.TB) *fakeS3 {
+	t.Helper()
 	f := &fakeS3{
 		bucket:  fakeS3Bucket,
 		objects: map[string]fakeObject{},
 		listErr: map[string]string{},
 		getErr:  map[string]string{},
 	}
-	f.srv = httptest.NewServer(f)
+	f.srv = httptest.NewUnstartedServer(f)
 	t.Cleanup(f.srv.Close)
-	return f
-}
-
-// newFakeS3TLS returns a server that is reached over https, which the CRD
-// requires, and makes minio-go trust its certificate.
-func newFakeS3TLS(t testing.TB) *fakeS3 {
-	t.Helper()
-	f := newFakeS3(t)
-	f.srv = httptest.NewTLSServer(f)
-	t.Cleanup(f.srv.Close)
-	file := filepath.Join(t.TempDir(), "ca.pem")
-	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
-	if err := os.WriteFile(file, cert, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SSL_CERT_FILE", file)
 	return f
 }
 

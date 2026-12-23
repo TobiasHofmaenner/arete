@@ -21,13 +21,11 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -129,9 +127,10 @@ func (r *BackupRepositoryReconciler) newValidationJob(
 	}
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      run.jobName,
-			Namespace: br.Spec.S3.CredentialsSecret.Namespace,
-			Labels:    labels(),
+			Name:        run.jobName,
+			Namespace:   br.Spec.S3.CredentialsSecret.Namespace,
+			Labels:      labels(),
+			Annotations: map[string]string{annotationLocation: repositoryLocation(br.Spec)},
 		},
 		Spec: batchv1.JobSpec{
 			TTLSecondsAfterFinished: new(int32(validationJobTTL.Seconds())),
@@ -227,88 +226,10 @@ func (r *BackupRepositoryReconciler) validatorPods(ctx context.Context, job *bat
 	return pods.Items, nil
 }
 
-// ----- runs that ended without a verdict -----
-
-// runOutOfMemory returns the condition for a failed Job whose validator was
-// killed because it needed more memory than it may use, and nil for every
-// other failure.
-//
-// Such a run says nothing about the repository, so the condition is Unknown.
-func (r *BackupRepositoryReconciler) runOutOfMemory(ctx context.Context, job *batchv1.Job) *metav1.Condition {
-	pods, err := r.validatorPods(ctx, job)
-	if err != nil || len(pods) == 0 {
+// newestOf returns the first of the pods of a Job, nil if there is none.
+func newestOf(pods []corev1.Pod) *corev1.Pod {
+	if len(pods) == 0 {
 		return nil
 	}
-	for _, c := range pods[0].Status.ContainerStatuses {
-		if c.Name != validatorContainerName || c.State.Terminated == nil ||
-			c.State.Terminated.Reason != containerReasonOOMKilled {
-			continue
-		}
-		limit := "no memory limit is set, the node ran out"
-		for _, spec := range job.Spec.Template.Spec.Containers {
-			if q, ok := spec.Resources.Limits[corev1.ResourceMemory]; ok {
-				limit = "its limit is " + q.String()
-			}
-		}
-		return condUnknown(aretev1alpha1.ReasonValidatorOutOfMemory, fmt.Sprintf(
-			"the validator ran out of memory (%s) and did not finish, so the backups are not verified; "+
-				"this does not mean that they are damaged. Raise the memory limit of the validation Jobs", limit))
-	}
-	return nil
-}
-
-// containerReasonOOMKilled is the reason the kubelet reports for a container
-// that was killed because of its memory use.
-const containerReasonOOMKilled = "OOMKilled"
-
-// timedOut returns the condition for a Job that was stopped at its deadline,
-// and nil for every other failure. A slow store or a lock held by a running
-// backup is no evidence against the repository, so the condition is Unknown.
-func timedOut(job *batchv1.Job) *metav1.Condition {
-	for _, c := range job.Status.Conditions {
-		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue &&
-			c.Reason == batchv1.JobReasonDeadlineExceeded {
-			return condUnknown(aretev1alpha1.ReasonValidationDeadlineExceeded, fmt.Sprintf(
-				"the validation did not finish within %s and was stopped, so the backups are not verified; "+
-					"possible causes are a repository lock that is never released, a slow store, or a pod "+
-					"that could not start",
-				time.Duration(ptrValue(job.Spec.ActiveDeadlineSeconds))*time.Second))
-		}
-	}
-	return nil
-}
-
-func ptrValue(p *int64) int64 {
-	if p == nil {
-		return 0
-	}
-	return *p
-}
-
-// unverifiedNote separates the finding of the last completed run from the
-// remark that a later run had no result.
-const unverifiedNote = "; a later run gave no result: "
-
-// failedRun returns the condition for a failed Job. verdict is the condition
-// to report when the validator itself found a problem.
-//
-// A run without a verdict never replaces a known problem: if the last
-// completed run found the repository invalid, that finding stays.
-func (r *BackupRepositoryReconciler) failedRun(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, job *batchv1.Job,
-	condType string, verdict *metav1.Condition,
-) *metav1.Condition {
-	unfinished := timedOut(job)
-	if unfinished == nil {
-		unfinished = r.runOutOfMemory(ctx, job)
-	}
-	if unfinished == nil {
-		return verdict
-	}
-	if known := apimeta.FindStatusCondition(br.Status.Conditions, condType); known != nil &&
-		known.Status == metav1.ConditionFalse {
-		finding, _, _ := strings.Cut(known.Message, unverifiedNote)
-		return condFalse(known.Reason, finding+unverifiedNote+unfinished.Message)
-	}
-	return unfinished
+	return &pods[0]
 }

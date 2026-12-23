@@ -125,7 +125,7 @@ type lastListing struct {
 }
 
 // inventoryDue reports whether the repository has to be listed again.
-// known is what currentInventory returned.
+// known is the inventory in status, nil if there is none for this location.
 //
 // "No objects" is always checked again. It costs a single request (see
 // listRepository) and is the one number that decides whether something may be
@@ -175,25 +175,6 @@ func nextInventory(name string, interval time.Duration, last time.Time) time.Tim
 		next = next.Add(interval)
 	}
 	return next
-}
-
-// currentInventory returns the inventory in status if it describes the
-// repository the spec points at, else nil. Call it before observedLocation
-// and observedGeneration are updated.
-func currentInventory(br *aretev1alpha1.BackupRepository) *aretev1alpha1.InventoryStatus {
-	st := &br.Status
-	if st.ObservedLocation == "" {
-		// Recorded by a version that did not note the location. It fits as
-		// long as the spec has not changed since.
-		if st.ObservedGeneration != br.Generation {
-			return nil
-		}
-		return st.ObservedInventory
-	}
-	if st.ObservedLocation != repositoryLocation(br.Spec) {
-		return nil
-	}
-	return st.ObservedInventory
 }
 
 // fullListing is what one walk over a repository yields.

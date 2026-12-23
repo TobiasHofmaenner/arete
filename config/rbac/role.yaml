@@ -16,16 +16,17 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - events
+  - pods
+  verbs:
+  - list
+- apiGroups:
+  - ""
+  resources:
   - persistentvolumeclaims
   verbs:
   - delete
   - get
-- apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - list
 - apiGroups:
   - ""
   resources:
@@ -71,3 +72,10 @@ rules:
   - create
   - list
   - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch

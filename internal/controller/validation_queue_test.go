@@ -342,7 +342,7 @@ func TestWaitingSince(t *testing.T) {
 	br := jobTestRepository()
 	forcedAt := now.Add(-5 * time.Minute)
 	since := func(last *metav1.Time) time.Time {
-		return waitingSince(br, last, 6*time.Hour, aretev1alpha1.ConditionMetadataValid, forcedAt, now)
+		return waitingSince(br, e2Level(br), last, forcedAt, now)
 	}
 	if got := since(mtime(now.Add(-8 * time.Hour))); got.Sub(now.Add(-2*time.Hour)).Abs() > time.Second {
 		t.Errorf("due by schedule: got %v", got)
@@ -362,6 +362,12 @@ func TestWaitingSince(t *testing.T) {
 	}}
 	if got := since(nil); !got.Equal(enabled) {
 		t.Errorf("never ran: got %v, want %v", got, enabled)
+	}
+	// The condition was Unknown before the location changed as well.
+	moved := now.Add(-time.Hour)
+	br.Status.LocationChangedAt = mtime(moved)
+	if got := since(nil); !got.Equal(moved) {
+		t.Errorf("not validated at the new location: got %v, want %v", got, moved)
 	}
 }
 

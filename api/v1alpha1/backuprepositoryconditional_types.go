@@ -187,6 +187,7 @@ const (
 	BRConditionalReasonOK                  = "OK"
 	BRConditionalReasonRepositoryNotFound  = "RepositoryNotFound"
 	BRConditionalReasonNoVariantForState   = "NoVariantForState"
+	BRConditionalReasonRepositoryUnproven  = "RepositoryUnproven"
 	BRConditionalReasonManifestSourceMiss  = "ManifestSourceMissing"
 	BRConditionalReasonManifestParseFailed = "ManifestParseFailed"
 	BRConditionalReasonApplyFailed         = "ApplyFailed"

@@ -284,18 +284,18 @@ func (r *BackupRepositoryReconciler) validatorImageFor(format aretev1alpha1.Back
 	switch format {
 	case aretev1alpha1.BackupFormatWalg:
 		if r.ValidatorImages.Walg == "" {
-			return "", fmt.Errorf("ARETE_VALIDATOR_WALG_IMAGE not configured")
+			return "", &setupError{aretev1alpha1.ReasonValidatorImageMissing, "ARETE_VALIDATOR_WALG_IMAGE not configured"}
 		}
 		return r.ValidatorImages.Walg, nil
 	case aretev1alpha1.BackupFormatRestic:
 		if r.ValidatorImages.Restic == "" {
-			return "", fmt.Errorf("ARETE_VALIDATOR_RESTIC_IMAGE not configured")
+			return "", &setupError{aretev1alpha1.ReasonValidatorImageMissing, "ARETE_VALIDATOR_RESTIC_IMAGE not configured"}
 		}
 		return r.ValidatorImages.Restic, nil
 	case aretev1alpha1.BackupFormatBarman:
-		return "", fmt.Errorf("barman validator not yet implemented")
+		return "", &setupError{aretev1alpha1.ReasonFormatNotImplemented, "barman validator not yet implemented"}
 	}
-	return "", fmt.Errorf("unknown format %q", format)
+	return "", &setupError{aretev1alpha1.ReasonFormatNotImplemented, fmt.Sprintf("unknown format %q", format)}
 }
 
 // e2ArgsFor returns the args passed to the validator image's ENTRYPOINT
