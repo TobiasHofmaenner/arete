@@ -123,6 +123,15 @@ type probeResult struct {
 	InventoryObsolete bool
 }
 
+// storeAnswered reports whether the store could be reached and delivered what
+// the probe asked for. A store can list and still not deliver, and a validator
+// fails then as it does for a damaged repository. A marker file that arrived
+// and cannot be parsed is an answer.
+func (p probeResult) storeAnswered() bool {
+	return p.Reachable && (p.BackupStateErr == nil ||
+		errors.Is(p.BackupStateErr, errMarkerDamaged) || errors.Is(p.BackupStateErr, errFormatNotImplemented))
+}
+
 // probeRepository runs one E1 cycle. Pure function over (spec, creds) — no
 // Kubernetes side effects. The returned probeResult captures every E1 sub-
 // signal the controller needs to set conditions; downstream computations
@@ -359,6 +368,9 @@ func detectFormatAndTimestamp(
 // errFormatNotImplemented marks a format the API accepts but arete cannot
 // read yet. Reported as Unknown, never as an empty repository.
 var errFormatNotImplemented = errors.New("backup format is not implemented")
+
+// errMarkerDamaged marks a marker file that was read and makes no sense.
+var errMarkerDamaged = errors.New("not valid")
 
 // --- wal-g ---
 

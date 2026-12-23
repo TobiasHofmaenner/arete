@@ -325,4 +325,21 @@ func TestReconcile_SampledSegmentIsDeleted(t *testing.T) {
 		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
 			metav1.ConditionUnknown, aretev1alpha1.ReasonSampledSegmentDeleted)
 	})
+
+	t.Run("the store lists but does not deliver", func(t *testing.T) {
+		l, w := start(t)
+		setLimits(t, time.Second, time.Second)
+		w.stall(gets("_backup_stop_sentinel.json"))
+		l.finish(labelLevelE3, 1, failed(9))
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
+			metav1.ConditionUnknown, aretev1alpha1.ReasonS3Unreachable)
+	})
+
+	t.Run("a damaged sentinel does not excuse it", func(t *testing.T) {
+		l, w := start(t)
+		w.put(walgPrefix+"/basebackups_005/base_"+segName(1, 20)+walgSentinelSuffix, "{", now.Add(-2*time.Hour))
+		l.finish(labelLevelE3, 1, failed(9))
+		wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionSampledIntegrityValid),
+			metav1.ConditionFalse, aretev1alpha1.ReasonSampledIntegrityFailed)
+	})
 }

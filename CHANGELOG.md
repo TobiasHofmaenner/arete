@@ -138,8 +138,8 @@ of the GitHub release.
   failed. wal-g and restic use the same exit code for a damaged repository and
   for an error on the way to it. arete records no answer where it can tell them
   apart: `RepositoryLocked` when restic could not lock the repository (exit code
-  11), `S3Unreachable` when a probe during or right after the run could not reach
-  the store. Both were reported as `False`.
+  11), `S3Unreachable` when a probe during the run could not reach the store, or
+  the probe right after it could not read from it. Both were reported as `False`.
 - A validation that did not end with a good result is repeated after an hour (a
   full retrieval with an interval: after a day) instead of after a whole
   interval. The pause doubles while there is no good result, up to the interval.

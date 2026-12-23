@@ -309,14 +309,14 @@ func explainFailedJob(
 }
 
 // explainRejection replaces the rejection in out by "no answer" when what
-// arete itself sees of the store explains why the validator failed. reachable
-// is the result of the probe made in this reconcile; br still has the
-// conditions of the one before, which was made while the validator ran.
+// arete itself sees of the store explains why the validator failed. answered
+// is what the probe made in this reconcile says (storeAnswered); br still has
+// the conditions of the one before, which was made while the validator ran.
 //
 // If the store cannot be asked right now, the result is not recorded. The Job
 // stays for ten minutes and is read again.
 func (r *BackupRepositoryReconciler) explainRejection(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, reachable bool,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, answered bool,
 	l validationLevel, out *levelOutcome,
 ) {
 	if out.completedResult == nil || out.completedResult.Status != metav1.ConditionFalse {
@@ -325,9 +325,9 @@ func (r *BackupRepositoryReconciler) explainRejection(
 	previous := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionReachable)
 	wasUnreachable := previous != nil && previous.Status == metav1.ConditionFalse &&
 		previous.Reason != aretev1alpha1.ReasonCredentialsUnavailable // then arete did not even ask
-	if !reachable || wasUnreachable {
+	if !answered || wasUnreachable {
 		out.completedResult = condUnknown(aretev1alpha1.ReasonS3Unreachable,
-			"arete could not reach the store either when the validator failed, so this says nothing about the "+
+			"arete could not read from the store either when the validator failed, so this says nothing about the "+
 				"repository; "+out.completedResult.Message+"; "+l.proven())
 		return
 	}

@@ -504,7 +504,7 @@ const (
 	// ReasonRepositoryLocked: the validator could not lock the repository,
 	// because another process held a lock for too long (restic only).
 	//
-	// A validator that failed while arete could not reach the store either
+	// A validator that failed while arete could not read from the store either
 	// reports ReasonS3Unreachable.
 	ReasonRepositoryLocked = "RepositoryLocked"
 

@@ -415,7 +415,8 @@ func (r *BackupRepositoryReconciler) writeStatus(
 //     runs starts on a later reconcile, in the order E2, E3, E4.
 //
 // p is the probe made in this reconcile. While it cannot reach the store no
-// Job is started, because its validator would fail for the same reason.
+// Job is started, because its validator would fail for the same reason. When
+// it could not read from the store, a failed validator proves nothing either.
 //
 // list provides the full listing E3 of a wal-g repository draws its sample
 // from. force2 to force4 say which levels the force annotations ask for,
@@ -442,7 +443,7 @@ func (r *BackupRepositoryReconciler) runValidations(
 	}
 	outcomes := []*levelOutcome{&e2.levelOutcome, &e3, &e4.levelOutcome}
 	for i, l := range validationLevels(br) {
-		r.explainRejection(ctx, br, creds, p.Reachable, l, outcomes[i])
+		r.explainRejection(ctx, br, creds, p.storeAnswered(), l, outcomes[i])
 		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
 			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
 		}

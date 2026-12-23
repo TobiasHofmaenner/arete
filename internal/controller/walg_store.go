@@ -182,7 +182,7 @@ func (s walgStore) sentinel(ctx context.Context, backup string, into any) error 
 		return fmt.Errorf("read sentinel %s: %w", key, err)
 	}
 	if err := json.Unmarshal(body, into); err != nil {
-		return fmt.Errorf("parse sentinel %s: %w", key, err)
+		return fmt.Errorf("parse sentinel %s: %w: %w", key, errMarkerDamaged, err)
 	}
 	return nil
 }
