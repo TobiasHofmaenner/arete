@@ -13,7 +13,7 @@ Alpha, but functionally complete. As of v0.5.x:
 - E1–E4 validation all shipped and running in production against real wal-g + restic repositories
 - `BackupRepository` (core) and `BackupRepositoryConditional` (the consumer-side decision driver) CRDs both live
 - Prometheus metrics, PrometheusRule alerts, and a Grafana dashboard ship with the chart
-- Per-format validators bundled as separate container images (`arete-validator-walg`, `arete-validator-restic`)
+- One validator container image per format: `arete-validator-walg` (built here) and the upstream `restic/restic` image
 
 Format coverage today: **wal-g**, **restic**. Others (e.g. `barman-cloud`) can be added by following the same pattern (an image + per-format job command builder) without touching core controller logic.
 
@@ -48,7 +48,7 @@ So consumers can tell what's authoritative vs. what's just claimed.
 
 ### Validator strategy: always latest, pinned per arete release
 
-arete ships **one validator container image per format**, pinned to the latest version of each tool per arete release. There is no per-version catalog; there is no per-tenant override. This is intentional — it makes arete double as a **forward-compatibility canary**: if a future arete release bumps the validator and validation starts failing against existing repos, you learn about the upcoming incompatibility *before* upgrading your production producer.
+arete uses **one validator container image per format**, pinned to one version of each tool per arete release. For wal-g that is the binary of the current `cnpg-plugin-wal-g` release, the program that writes the repositories. There is no per-version catalog; there is no per-tenant override. This is intentional: it makes arete double as a **forward-compatibility canary**: if a future arete release bumps the validator and validation starts failing against existing repos, you learn about the upcoming incompatibility *before* upgrading your production producer.
 
 ### Strict contract
 
@@ -273,7 +273,14 @@ spec:
   interval: 5m
   url: oci://ghcr.io/tobiashofmaenner/charts/arete
   ref:
-    tag: 0.5.17
+    tag: 0.5.38          # see CHANGELOG.md for the latest version
+  # Accept only charts that arete's release workflow signed. Works for versions
+  # after 0.5.38 and needs Flux 2.8 or newer.
+  # verify:
+  #   provider: cosign
+  #   matchOIDCIdentity:
+  #     - issuer: ^https://token\.actions\.githubusercontent\.com$
+  #       subject: ^https://github\.com/TobiasHofmaenner/arete/\.github/workflows/release\.yaml@refs/tags/v
 
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
@@ -298,6 +305,34 @@ spec:
 ```
 
 Add additional `childResourceTargets` if your BRCs materialize other GVKs.
+
+Every change is tested on the oldest Kubernetes minor version that upstream still supports and on the newest one that [kind](https://kind.sigs.k8s.io/) provides (currently 1.35 and 1.37).
+
+### Verify a release
+
+Versions after 0.5.38 are signed without a long-lived key: the signature proves that the release workflow of this repository built the artifact from a version tag. The same commands work for `arete`, `arete-validator-walg` and `charts/arete`.
+
+With [cosign](https://github.com/sigstore/cosign) 3:
+
+```bash
+cosign verify ghcr.io/tobiashofmaenner/arete:<version> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/TobiasHofmaenner/arete/.github/workflows/release.yaml@refs/tags/v<version>
+```
+
+The build provenance (source commit, workflow and run), with the GitHub CLI:
+
+```bash
+gh attestation verify oci://ghcr.io/tobiashofmaenner/arete:<version> --repo TobiasHofmaenner/arete
+```
+
+The software bill of materials of an image (SPDX):
+
+```bash
+docker buildx imagetools inspect ghcr.io/tobiashofmaenner/arete:<version> --format '{{ json .SBOM.SPDX }}'
+```
+
+Published versions are not overwritten. To pin one exactly, use its digest.
 
 ## License
 
