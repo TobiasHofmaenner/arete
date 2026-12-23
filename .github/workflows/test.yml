@@ -55,5 +55,9 @@ jobs:
       # copies the CRDs into the Helm chart. A difference here means generated
       # files were not committed with the change that needs them. The chart's
       # CRD once missed a field this way, which made the feature unusable.
+      # Without the first command git diff ignores files that are new, such as
+      # the CRD of a new kind.
       - name: Check generated files are committed
-        run: git diff --exit-code
+        run: |
+          git add --intent-to-add .
+          git diff --exit-code
