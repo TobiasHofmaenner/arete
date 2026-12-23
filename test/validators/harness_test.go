@@ -187,6 +187,19 @@ func start(t *testing.T, format aretev1alpha1.BackupFormat) *harness {
 	return h
 }
 
+// extraEnv passes more variables to the validators.
+func (h *harness) extraEnv(env map[string]string) {
+	h.t.Helper()
+	br := &aretev1alpha1.BackupRepository{}
+	if err := h.client.Get(h.t.Context(), client.ObjectKey{Name: h.name}, br); err != nil {
+		h.t.Fatal(err)
+	}
+	br.Spec.S3.ExtraEnv = env
+	if err := h.client.Update(h.t.Context(), br); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // declareAgain deletes the BackupRepository and creates it again.
 func (h *harness) declareAgain() {
 	h.t.Helper()

@@ -393,9 +393,11 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 				work, bin := t.TempDir(), t.TempDir()
 				// The stand-in prints more than ten lines (the script tails
 				// ten) and, like wal-g backup-fetch, writes into the
-				// directory it is given.
+				// directory it is given. With more retries wal-g does not give up
+				// on a damaged file before the deadline of the Job.
 				stub := "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo \"line $i\"; done\n" +
 					"[ \"$1\" = backup-fetch ] && echo restored > \"$2/PG_VERSION\"\n" +
+					"[ \"$1\" = backup-fetch ] && [ \"$WALG_DOWNLOAD_FILE_RETRIES\" -gt 2 ] && exit 9\n" +
 					"exit ${STUB_RC}\n"
 				if err := os.WriteFile(filepath.Join(bin, tc.binary), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
@@ -406,6 +408,7 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 				}
 				cmd := exec.Command(sh, "-c", script)
 				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"),
+					"WALG_DOWNLOAD_FILE_RETRIES=15", // from extraEnv
 					"STUB_RC="+map[int]string{0: "0", 3: "3"}[wantRC])
 				out, err := cmd.CombinedOutput()
 

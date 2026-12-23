@@ -176,6 +176,10 @@ of the GitHub release.
 - A full retrieval that fails while its volume is full (less than 64 MiB and less
   than a tenth of it free) gives no answer (`ValidatorVolumeFull`). It was reported
   as `False`.
+- In a full retrieval, wal-g gives up on a file it cannot extract about seven
+  minutes after the first attempt, whatever `WALG_DOWNLOAD_FILE_RETRIES` in
+  `spec.s3.extraEnv` says. With its default it goes on for more than an hour, and
+  the deadline of the Job would hide that the backup is damaged.
 - No validation Job is started while the probe cannot reach the store. The run
   waits with the reason `S3Unreachable`.
 - When the spec points at another repository, the results of the old one are

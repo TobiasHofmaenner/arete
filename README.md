@@ -393,6 +393,8 @@ The alert `AreteValidationWaiting` fires when a run has waited for its turn for 
 
 **Runs without an answer.** A validator that never starts, is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), runs out of space on its volume (E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
+In a full retrieval, wal-g downloads a file that it could not extract again and gives up about seven minutes after the first attempt. Only then is a damaged file reported. If retrieval and repetitions together need more than an hour, the result is `ValidationDeadlineExceeded` instead.
+
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
 
 arete does not limit `fullRetrievalPVCSize`. For wal-g the volume must hold the restored database: at least the uncompressed size of its data directory, plus room for growth. `status.claimedLatestBackup.uncompressedSizeBytes` is a first estimate if the newest base backup is a full one and not a delta backup. For restic the volume holds only a cache with the index, the snapshots and the directory metadata, because file contents are read but not stored.

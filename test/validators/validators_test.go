@@ -144,6 +144,19 @@ func TestWalg_DamagedSegment(t *testing.T) {
 	h.want(br, aretev1alpha1.ConditionSampledIntegrityValid, False, aretev1alpha1.ReasonSampledIntegrityFailed)
 }
 
+// wal-g tries a file it cannot extract several times, with pauses of minutes.
+// It has to give up before the deadline of the Job, or the damage would not be
+// reported.
+func TestWalg_DamagedTarPart(t *testing.T) {
+	t.Parallel() // nearly all of the time are the pauses
+	h := start(t, walg)
+	h.produce()
+	h.extraEnv(map[string]string{"WALG_DOWNLOAD_CONCURRENCY": "1"}) // fewer attempts
+	damage(t, h.largest("basebackups_005"))
+	br := h.validate(aretev1alpha1.AnnotationForceE4)
+	h.want(br, aretev1alpha1.ConditionFullRetrievalCompleted, False, aretev1alpha1.ReasonFullRetrievalFailed)
+}
+
 func TestWalg_MissingTarPart(t *testing.T) {
 	h := start(t, walg)
 	h.produce()

@@ -258,12 +258,18 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// extracted directory (decompressed PG data dir). Throughput
 		// includes the PVC write, which is what the user actually pays
 		// for in a real restore — that's the number worth trending.
+		//
+		// WALG_DOWNLOAD_FILE_RETRIES: wal-g downloads a file it could not
+		// extract again and again, with pauses of up to five minutes. With its
+		// default of 15 a damaged file outlasts the deadline of the Job, which
+		// would hide the rejection. With 2 it gives up about seven minutes
+		// after the first attempt, which still covers a short outage.
 		return "set -e; " +
 			"W='" + workDir + "'; " +
 			"rm -rf \"$W/extract\" \"$W/.wal-g\"; " +
 			"mkdir -p \"$W/extract\"; " +
 			"START=$(date +%s); " +
-			"RC=0; wal-g backup-fetch \"$W/extract\" LATEST >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
+			"RC=0; WALG_DOWNLOAD_FILE_RETRIES=2 wal-g backup-fetch \"$W/extract\" LATEST >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
 			e4CheckVolume +
 			"tail -10 \"$W/arete-e4.log\"; " +
 			"END=$(date +%s); " +
