@@ -94,7 +94,9 @@ of the GitHub release.
 - Images are published for version tags only. Commits on the main branch no
   longer publish `main` and `sha-` tags.
 - The `latest` tag no longer moves to prereleases.
-- A published version is never overwritten.
+- A published version is never overwritten. An image or a chart gets its version
+  tag last, after it has been signed and the signature has been checked. This
+  also holds when a release that failed halfway is repeated.
 - One repository is listed in full at a time. Those that are due wait in line
   without occupying a worker, and the listings are spread over
   `metadataValidationInterval`. A restart lists only what is due. After the
