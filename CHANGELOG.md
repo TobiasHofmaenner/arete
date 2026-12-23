@@ -125,8 +125,9 @@ of the GitHub release.
 - A good validation result expires when no newer one arrives within the interval
   of its level, the probe interval, two hours in the queue and the deadline of
   the Job. The condition, and with it `Healthy`, becomes `Unknown` with the
-  reason `ValidationOverdue`. A full retrieval without an interval does not
-  expire.
+  reason `ValidationOverdue`. A scheduled full retrieval whose last run was not
+  successful gets one more day, in which it is repeated once. A full retrieval
+  without an interval does not expire.
 - A validation that cannot start turns its condition to `Unknown` with the cause:
   the Job was refused, or its pod did not start within ten minutes. It was only
   logged.

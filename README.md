@@ -43,7 +43,7 @@ Listing every object of a repository is the heaviest request arete makes. It is 
 - **One repository at a time.** A repository that is due while another is being listed does its normal probe, waits in line without occupying a worker, and is listed as soon as its turn comes. The order is first come, first served.
 - **Spread over the interval.** Each repository is listed once per `metadataValidationInterval`, at a point in the interval that is derived from its name.
 - **Kept across restarts.** `status.observedInventory.observedAt` records when it was taken, `status.observedLocation` (format, endpoint, bucket and prefix) which repository it describes. After a restart only repositories that are due are listed. When the spec points to another repository, the old numbers are removed at once.
-- **One listing for both purposes.** A listing made for E3 also renews the inventory. If the E3 Job cannot be created, its sample is kept for up to an hour.
+- **One listing for both purposes.** A listing made for E3 also renews the inventory. An E3 that is due at another time than the inventory, for example the repeat of one without a good result, needs a listing of its own. If the E3 Job cannot be created, its sample is kept for up to an hour.
 
 A listing is aborted when the store sends nothing for two minutes, or after ten minutes in all, and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
 
@@ -75,8 +75,8 @@ For each validation level there are two times: when the last run finished, whate
 
 `MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
 
-- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message. The proof expires at the same time as without that run. Only a full retrieval whose result was lost replaces it (`ValidationResultLost`), because that run may have been a rejection.
-- **False**: a validator ran to its end and failed, and arete's own probe could reach the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
+- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message and does not renew the proof (see Expiry below). Only a full retrieval whose result was lost replaces it (`ValidationResultLost`), because that run may have been a rejection.
+- **False**: a validator ran to its end and failed, and arete itself could read from the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
 - **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
 
 | Reason (Unknown) | Meaning |
@@ -104,7 +104,7 @@ A refused Job is reported at once. A pod gets ten minutes to start before the co
 
 A run that is due and waits for its turn (see [Validation Jobs](#validation-jobs)) changes nothing until the last result expires.
 
-**Expiry.** A good result expires when no newer one has replaced it after the level's interval, plus one `probeInterval`, two hours of waiting for its turn, and the deadline of the Job (30 minutes, one hour for E4). With `metadataValidationInterval: 6h` and `probeInterval: 10m` that is 8 h 40 min after the last success. The message then also says what the due run waits for. Without `fullRetrievalInterval`, a full retrieval is started by hand only and its result does not expire.
+**Expiry.** A good result expires when no newer one has replaced it after the level's interval, plus one `probeInterval`, two hours of waiting for its turn, and the deadline of the Job (30 minutes, one hour for E4). With `metadataValidationInterval: 6h` and `probeInterval: 10m` that is 8 h 40 min after the last success. A scheduled E4 whose last run was not successful gets one more day, because it is repeated only after a day. If the repetition gives no answer either, the result expires. The message then also says what the due run waits for. Without `fullRetrievalInterval`, a full retrieval is started by hand only and its result does not expire.
 
 **Location.** Results belong to the repository they were obtained from: format, endpoint, bucket and prefix. When one of these changes, arete drops the results of the old location, ignores validations of it that are still running, and validates the new one. `status.observedLocation` names the location the status describes.
 
@@ -271,7 +271,7 @@ State derivation:
 - **`healthy`**: BR's `Healthy` rollup condition is True
 - **`degraded`**: anything else (broken, in-flight, never-validated)
 
-If a repository was proven good but that result expired, could not be renewed, or belongs to another location, or if the newest base backup has not been checked for completeness yet, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until a validation gives an answer. A decision made earlier stays as it is.
+If a repository was proven good but that result expired, could not be renewed, or belongs to another location, if the result of a full retrieval was lost, or if `BackupComplete` is Unknown after `MetadataValid` was proven, arete makes no first decision: `Decided` is False with reason `RepositoryUnproven` until there is an answer. A decision made earlier stays as it is.
 
 Stickiness comes for free from the *target system's* immutability rules — e.g., cnpg's `bootstrap.*` field is immutable after Cluster creation, so a state flip after first materialization can't silently flip the bootstrap mode. Surfaced as `ChildApplied=False reason=ImmutableFieldRejected`.
 

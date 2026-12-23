@@ -151,6 +151,42 @@ func TestReconcile_InterruptedRunKeepsTheProofAndIsRepeated(t *testing.T) {
 	wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
 }
 
+// An E4 is repeated after a day only. A node that is drained once must not
+// raise an alarm until then, and the proof must not last for ever either.
+func TestReconcile_InterruptedFullRetrieval(t *testing.T) {
+	const week = 7 * 24 * time.Hour
+	br := forcedE4("e4-interrupted")
+	br.Annotations = nil
+	br.Spec.FullRetrievalInterval = &metav1.Duration{Duration: week}
+	br.Spec.MetadataValidationInterval.Duration = 2 * week // out of the way
+	at := metav1.NewTime(time.Now().Add(-week - time.Minute))
+	br.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: at, TriggerSource: aretev1alpha1.TriggerSourceScheduled}
+	br.Status.VerifiedLastSuccessfulFullRetrievalAt = &at
+	setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, goodResult)
+	if until, _ := e4Level(br).validUntil(0); !until.Equal(at.Add(week + 3*time.Hour)) {
+		t.Errorf("without an interrupted run the proof counts until %s", until)
+	}
+
+	l := startLifecycle(t, br)
+	l.reconcile()
+	l.interrupt(labelLevelE4)
+	l.reconcile()
+	l.pass(23 * time.Hour)
+	br = l.reconcile()
+	if n := countJobs(t, l.r); n != 0 {
+		t.Fatalf("repeated after less than a day: %d Jobs", n)
+	}
+	wantCond(t, find(br, aretev1alpha1.ConditionFullRetrievalCompleted), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+
+	l.pass(2 * time.Hour)
+	l.reconcile()
+	l.interrupt(labelLevelE4)
+	l.reconcile()
+	l.pass(3 * time.Hour)
+	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionFullRetrievalCompleted),
+		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
+}
+
 func TestReconcile_LockedRepositoryIsNotRejected(t *testing.T) {
 	l := startLifecycle(t, neverValidated("locked"))
 	l.reconcile()

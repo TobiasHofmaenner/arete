@@ -182,12 +182,18 @@ const acceptedWait = 2 * time.Hour
 //
 // The allowance is what a healthy arete can need at most: the interval, one
 // probe interval until the due run is noticed, the wait for its turn, and the
-// run itself.
+// run itself. The wait also covers that a run is stopped once and repeated,
+// except for E4, whose pause is a day. An E4 that was stopped gets this day in
+// addition, but only one: if the repetition is stopped as well, the proof
+// expires.
 func (l validationLevel) validUntil(probeInterval time.Duration) (until time.Time, ok bool) {
 	if l.interval == nil || l.lastSuccess == nil {
 		return time.Time{}, false
 	}
 	allowance := l.interval.Duration + probeInterval + acceptedWait + l.deadline
+	if l.retryPause > acceptedWait && !l.lastRunSucceeded() {
+		allowance += l.retryPause
+	}
 	return l.lastSuccess.Add(allowance), true
 }
 

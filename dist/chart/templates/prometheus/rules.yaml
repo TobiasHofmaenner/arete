@@ -82,8 +82,9 @@ spec:
 
     # A single validation level without a current answer: its Job could not
     # be created, its pod did not start, the validator was killed or ran into
-    # its deadline, its last result expired, or the location changed and was
-    # not validated yet. The reason of the condition says which. Two hours
+    # its deadline, found the repository locked or the store unreadable, the
+    # result was lost or expired, or the location changed and was not
+    # validated yet. The reason of the condition says which. Two hours
     # leave room for the first runs of a new repository, which wait for each
     # other and for those of other repositories. Aggregated without the pod
     # label, so a restart of the controller does not start the two hours again.
@@ -134,8 +135,8 @@ spec:
           fix the producer.
 
     # The three alerts below mean that a validator ran to its end and failed
-    # while arete itself could reach the store. A validator that could not run
-    # is reported by AreteValidationWithoutResult instead.
+    # while arete itself could read from the store. A validator that gave no
+    # answer is reported by AreteValidationWithoutResult instead.
     #
     # E2 metadata validation failure — sentinel parsing or backup-list
     # broke. Often a producer/consumer version skew.
@@ -202,8 +203,8 @@ spec:
     rules:
     # The last good result of a level has expired. arete exports the time at
     # which that happens (last success + the level's interval + an allowance
-    # for the run itself and the queue), and Prometheus compares it with the
-    # clock. That also works when arete no longer reconciles the repository
+    # for the run itself, the queue and one repetition), and Prometheus
+    # compares it with the clock. That also works when arete no longer reconciles the repository
     # and its conditions stay at their last value. It does not work when the
     # manager is gone, because the series ends with it: see AreteNotRunning.
     # It follows the interval of each repository and covers every level that

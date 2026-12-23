@@ -168,11 +168,11 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 
 	// Without a prior decision there is nothing to hold on to, but a result
 	// that merely lapsed (too old, not renewable right now, or from another
-	// location) is no reason to pick whenDegraded either, nor is a base backup
-	// that could not be checked yet because its last WAL segment is still on
-	// its way: arete checks such a repository again on its own, and an
-	// irreversible choice between restoring and initialising must not depend on
-	// that timing. Wait; the BackupRepository watch brings the next state here.
+	// location) is no reason to pick whenDegraded either, nor is a full
+	// retrieval whose result was lost, nor a base backup whose completeness is
+	// not known: arete checks such a repository again, and an irreversible
+	// choice between restoring and initialising must not depend on that timing.
+	// Wait; the BackupRepository watch brings the next state here.
 	if state == brStateDegraded && isHealthyUnknown(&br) && provenResultLapsed(&br) {
 		r.setBRConditionalCondition(&brc,
 			aretev1alpha1.BRConditionalDecided, metav1.ConditionFalse,
