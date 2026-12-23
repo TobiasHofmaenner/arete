@@ -281,22 +281,19 @@ func (r *BackupRepositoryReconciler) claimSlot(
 	// just created may not have reached the cache yet.
 	ctx, cancel := context.WithTimeout(ctx, slotCountTimeout)
 	defer cancel()
-	running, err := runningValidations(ctx, r.liveReader())
+	running, err := r.runningValidations(ctx, r.liveReader())
 	if err != nil {
 		// Unknown is treated as full: better a late run than too many.
 		return wait("could not count the running validation Jobs: " + err.Error())
 	}
-	if running[br.UID] > 0 {
+	if running[br.UID] {
 		return &validationWait{since: since, reason: waitRepositoryBusy,
 			detail: "another validation of this repository runs"}
 	}
 
-	used := 0
-	for _, jobs := range running {
-		used += jobs
-	}
+	used := len(running)
 	for uid := range q.starting {
-		if running[uid] == 0 {
+		if !running[uid] {
 			used++
 		}
 	}
@@ -342,20 +339,34 @@ func (r *BackupRepositoryReconciler) forcePending(br *aretev1alpha1.BackupReposi
 	return revalidate || e4
 }
 
-// runningValidations counts the validation Jobs that run in the whole
-// cluster, by the UID of the BackupRepository that controls them.
+// runningValidations returns the repositories (by UID) that have a validation
+// Job running, in the whole cluster. Each of them uses one slot. The Jobs are
+// read through c.
 //
-// The label alone does not make a Job count. Anyone who may create Jobs in a
-// namespace can set it, and could use up the limit for everybody.
-func runningValidations(ctx context.Context, c client.Reader) (map[types.UID]int, error) {
+// Validation Jobs run in the namespaces of the tenants, and whoever may create
+// Jobs there can copy the label and the owner reference of one. Such copies
+// must not use up the limit for everybody. They cost at most the one slot that
+// their repository may use anyway, and none if the repository does not exist.
+func (r *BackupRepositoryReconciler) runningValidations(
+	ctx context.Context, c client.Reader,
+) (map[types.UID]bool, error) {
+	var repositories aretev1alpha1.BackupRepositoryList
+	if err := r.List(ctx, &repositories); err != nil {
+		return nil, err
+	}
+	exists := make(map[types.UID]bool, len(repositories.Items))
+	for i := range repositories.Items {
+		exists[repositories.Items[i].UID] = true
+	}
 	var jobs batchv1.JobList
 	if err := c.List(ctx, &jobs, client.HasLabels{labelOwnerName}); err != nil {
 		return nil, err
 	}
-	running := map[types.UID]int{}
+	running := map[types.UID]bool{}
 	for i := range jobs.Items {
-		if owner := validationJobOwner(&jobs.Items[i]); owner != nil && jobHoldsSlot(&jobs.Items[i]) {
-			running[owner.UID]++
+		owner := validationJobOwner(&jobs.Items[i])
+		if owner != nil && exists[owner.UID] && jobHoldsSlot(&jobs.Items[i]) {
+			running[owner.UID] = true
 		}
 	}
 	return running, nil
@@ -485,16 +496,12 @@ func (slotFreedPredicate) Delete(e event.DeleteEvent) bool {
 // free slots. Without it a free slot would stay unused until the next probe
 // of the repository whose turn it is. That probe remains the fallback.
 func (r *BackupRepositoryReconciler) nextInQueue(ctx context.Context, _ client.Object) []reconcile.Request {
-	running, err := runningValidations(ctx, r.Client)
+	running, err := r.runningValidations(ctx, r.Client)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Could not count the running validation Jobs")
 		return nil
 	}
-	free := r.maxConcurrentValidations()
-	for _, jobs := range running {
-		free -= jobs
-	}
-	names := r.queue.front(free)
+	names := r.queue.front(r.maxConcurrentValidations() - len(running))
 	requests := make([]reconcile.Request, 0, len(names))
 	for _, name := range names {
 		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})

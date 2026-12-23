@@ -331,7 +331,7 @@ A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `gra
 
 E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owned by the `BackupRepository`.
 
-**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). The number of running Jobs is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
+**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). What counts is how many existing repositories have a Job running, so Jobs that somebody else creates with a copied owner reference cannot use up the limit. The number is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
 
 | Reason | Meaning |
 |---|---|

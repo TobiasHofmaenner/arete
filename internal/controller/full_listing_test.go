@@ -791,7 +791,8 @@ func TestReconcile_E3DoesNotListWithoutASlot(t *testing.T) {
 	f := newFakeS3(t)
 	br := e3Repository(f, "no-slot", 30)
 	br.Status.ObservedInventory = inventoryOf(time.Now().Add(-time.Minute), 42)
-	r := startController(t, br, runningJobOf(namedRepository("other", time.Hour)))
+	other := namedRepository("other", time.Hour)
+	r := startController(t, br, other, runningJobOf(other))
 	r.MaxConcurrentValidations = 1
 
 	probe(t.Context(), t, r, br.Name)

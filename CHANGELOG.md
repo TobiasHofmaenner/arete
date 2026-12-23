@@ -25,7 +25,8 @@ of the GitHub release.
 - Metric `arete_inventory_timestamp_seconds` and alert `AreteInventoryOutdated`.
 - Chart value `validationJobs.maxConcurrent` (`--max-concurrent-validations`):
   how many validation Jobs may run in the cluster at the same time, 4 by
-  default, from 1 to 64. The repository that has waited longest goes first.
+  default, from 1 to 64. The repository that has waited longest goes first. Jobs
+  that somebody else creates with a copied owner reference do not use up the limit.
 - Chart value `validationJobs.resources` (`--validation-job-resources`): requests
   and limits of the validator containers, by default 100m CPU and 256Mi memory
   requested and 2Gi memory as the limit.
