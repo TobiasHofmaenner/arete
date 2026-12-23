@@ -173,6 +173,9 @@ of the GitHub release.
   is another one, and the message of `BackupCurrent` names it. If there is no
   other, `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture`. It was
   `True` until that date, however old the last backup was.
+- Folder objects, which some clients create (zero bytes, and a key that ends with
+  `/`), no longer count as content. A prefix that holds nothing else is empty. A
+  folder named `snapshots/` passed for a restic snapshot.
 - The messages of the API server and the field descriptions give the limits of
   intervals in hours and say that there is no unit for days. The limits are the
   same.

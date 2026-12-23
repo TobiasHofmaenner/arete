@@ -470,6 +470,55 @@ func TestEmpty_RemembersABackup(t *testing.T) {
 	})
 }
 
+// Some clients create folders as empty objects. They are not content, neither
+// now nor as deleted versions.
+func TestEmpty_FolderObjects(t *testing.T) {
+	const prefix = "tenant/data"
+	folders := func(l *lifecycle) {
+		for _, dir := range []string{"/", "/data/", "/snapshots/"} {
+			l.s3.put(prefix+dir, "", time.Now().Add(-time.Hour))
+		}
+	}
+	t.Run("present", func(t *testing.T) {
+		l := startEmpty(t, "folders")
+		folders(l)
+		if br := l.reconcile(); br.Status.ObservedInventory.ObjectCount != 0 || br.Status.ClaimedLastSuccessfulBackup != nil {
+			t.Errorf("%d objects, last backup %v", br.Status.ObservedInventory.ObjectCount, br.Status.ClaimedLastSuccessfulBackup)
+		}
+		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
+	})
+	t.Run("deleted", func(t *testing.T) {
+		l := startEmpty(t, "folders")
+		folders(l)
+		l.s3.deleteVersioned(prefix)
+		l.reconcile()
+		l.declare("db", time.Minute, nil).wantDecision(whenEmpty)
+	})
+	t.Run("in front of an object", func(t *testing.T) {
+		l := startEmpty(t, "folders")
+		l.reconcile()
+		c := l.declare("db", time.Minute, nil)
+		folders(l)
+		l.s3.put(prefix+"/snapshots/aaa", "x", time.Now())
+		c.wantRefusal(reasonUnproven, "holds objects under its prefix")
+	})
+	t.Run("in front of a deleted object", func(t *testing.T) {
+		l := startEmpty(t, "folders")
+		folders(l)
+		l.s3.put(prefix+"/snapshots/aaa", "x", time.Now())
+		l.s3.deleteVersioned(prefix)
+		l.reconcile()
+		l.declare("db", time.Minute, nil).wantRefusal(reasonNotNew, `for example of "snapshots/aaa"`)
+	})
+	t.Run("with content", func(t *testing.T) {
+		l := startEmpty(t, "folders")
+		l.s3.put(prefix+"/data/", "x", time.Now())
+		if state := deriveBRState(l.reconcile()); state == brStateEmpty {
+			t.Error("an object that holds something was left out")
+		}
+	})
+}
+
 // After a change of the location, the status keeps the time of the old last
 // backup until the new location was read. That is not a backup at the new one.
 func TestEmpty_ABackupElsewhereIsNotRemembered(t *testing.T) {

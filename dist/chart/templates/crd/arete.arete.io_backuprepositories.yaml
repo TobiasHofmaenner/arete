@@ -719,8 +719,9 @@ spec:
                     format: date-time
                     type: string
                   objectCount:
-                    description: objectCount is the total number of S3 objects under
-                      spec.s3.prefix.
+                    description: |-
+                      objectCount is the total number of S3 objects under spec.s3.prefix. Folder
+                      objects, which have zero bytes and a key that ends with "/", do not count.
                     format: int64
                     type: integer
                   observedAt:

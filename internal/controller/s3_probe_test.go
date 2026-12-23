@@ -285,6 +285,29 @@ func TestWalgCheck_BackupDatedInTheFuture(t *testing.T) {
 	wantCheck(t, w.check(time.Now()), condIsFalse, aretev1alpha1.ReasonBackupFilesMissing, "base backup "+newest)
 }
 
+// A folder that a client created is an object of zero bytes. It must not pass
+// for a snapshot, but a listing of one level still shows what lies below it.
+func TestListObjects_LeavesOutFolderObjects(t *testing.T) {
+	f := newFakeS3(t)
+	f.put(testPrefix+"/snapshots/", "", t2)
+	p, err := readState(f, t, testPrefix, aretev1alpha1.BackupFormatRestic)
+	if err != nil || p.BackupListed || p.LastSuccessfulBackup != nil {
+		t.Errorf("listed = %v, last backup = %v, err = %v", p.BackupListed, p.LastSuccessfulBackup, err)
+	}
+
+	f.put(testPrefix+"/data/00/pack", "x", t2)
+	var names []string
+	for obj, err := range listObjects(t.Context(), f.client(t), f.bucket, minio.ListObjectsOptions{Prefix: testPrefix + "/"}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, strings.TrimPrefix(obj.Key, testPrefix+"/"))
+	}
+	if !slices.Equal(names, []string{"data/", "snapshots/"}) {
+		t.Errorf("one level holds %q", names)
+	}
+}
+
 func TestDetectFormat_UnimplementedFormatIsAnError(t *testing.T) {
 	f := newFakeS3(t)
 	p, err := readState(f, t, "tenant/pg", aretev1alpha1.BackupFormatBarman)

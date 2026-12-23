@@ -559,6 +559,11 @@ func readResticLatestSnapshotTime(
 // its end always yields an error as its last element. minio-go ends the loop
 // without one when the context expires between two pages, and half a listing
 // would look like missing objects.
+//
+// It leaves out folder objects: zero bytes, and a key that ends with "/". The
+// web console of a store and some other clients create them. They hold nothing,
+// and no backup tool writes or reads them. A common prefix looks the same, but
+// has no date.
 func listObjects(
 	ctx context.Context, client *minio.Client, bucket string, opts minio.ListObjectsOptions,
 ) iter.Seq2[minio.ObjectInfo, error] {
@@ -571,6 +576,9 @@ func listObjects(
 				return
 			}
 			heard()
+			if obj.Size == 0 && strings.HasSuffix(obj.Key, "/") && !obj.LastModified.IsZero() {
+				continue
+			}
 			if !yield(obj, nil) {
 				return
 			}

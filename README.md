@@ -47,7 +47,7 @@ Listing every object of a repository is the heaviest request arete makes. It is 
 
 A listing is aborted when the store sends nothing for two minutes, or after ten minutes in all, and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
 
-An empty repository is recognised with a single request on every probe and does not wait in line.
+An empty repository is recognised with a single request on every probe and does not wait in line. Folder objects, which some clients create (zero bytes, and a key that ends with `/`), are not content: arete does not count them, and a prefix that holds nothing else is empty.
 
 The [completeness check](#what-the-wal-g-checks-prove) of a wal-g repository lists all WAL behind the newest base backup, which can be a large part of the repository. It takes part in the same line. While it waits, `BackupComplete` keeps its last result until that expires like any other (see [Expiry](#what-a-validation-condition-says)).
 

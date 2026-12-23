@@ -316,7 +316,8 @@ type LatestBackupStatus struct {
 // InventoryStatus is the arete-observed summary of repository contents
 // (from S3 LIST). Lives under status.observedInventory.
 type InventoryStatus struct {
-	// objectCount is the total number of S3 objects under spec.s3.prefix.
+	// objectCount is the total number of S3 objects under spec.s3.prefix. Folder
+	// objects, which have zero bytes and a key that ends with "/", do not count.
 	ObjectCount int64 `json:"objectCount"`
 
 	// totalBytes is the cumulative size of all objects.
