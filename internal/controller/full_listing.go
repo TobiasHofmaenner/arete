@@ -154,7 +154,10 @@ func (r *BackupRepositoryReconciler) inventoryDue(
 		if !ok || v.(lastListing).failed {
 			return true
 		}
-		taken = v.(lastListing).at
+		taken = v.(lastListing).at.Round(0) // the wall clock, like the time in status
+	}
+	if forceTimestampInFuture(taken, now) {
+		return true // the clock was set back since
 	}
 	return !now.Before(nextInventory(br.Name, br.Spec.MetadataValidationInterval.Duration, taken))
 }

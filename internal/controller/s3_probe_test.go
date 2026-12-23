@@ -19,12 +19,14 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/minio/minio-go/v7"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -114,7 +116,8 @@ func TestWalgSentinel_ParsesTheNewest(t *testing.T) {
 	f := newFakeS3(t)
 	older := strings.Replace(validSentinel, "2026-11-02", "2026-11-01", 1)
 	f.put(walgPrefix+"/basebackups_005/base_000000010000000000000004_backup_stop_sentinel.json", older, t0)
-	f.put(walgPrefix+"/basebackups_005/base_000000010000000000000009_backup_stop_sentinel.json", validSentinel, t1)
+	f.put(walgPrefix+"/basebackups_005/base_000000010000000000000009_backup_stop_sentinel.json", validSentinel,
+		t1.Add(time.Minute)) // uploaded after the backup had finished
 	// Per-backup data lives in a subdirectory and must not be mistaken for a sentinel.
 	f.put(walgPrefix+"/basebackups_005/base_000000010000000000000009/tar_partitions/part_1.tar.lz4", "x", t2)
 
@@ -142,6 +145,23 @@ func TestWalgSentinel_ParsesTheNewest(t *testing.T) {
 	if latest.UncompressedSizeBytes == nil || latest.UncompressedSizeBytes.Value() != 8388608 {
 		t.Errorf("uncompressed size = %v", latest.UncompressedSizeBytes)
 	}
+}
+
+// The finish time in the sentinel comes from the clock of the database host.
+// If that was ahead, the time of the upload says when the backup was there.
+func TestWalgSentinel_FinishTimeInTheFuture(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	uploaded := now.Add(-90 * 24 * time.Hour)
+	w := newWalgRepo(t)
+	w.backup(1, 5, 7, uploaded, fmt.Sprintf(`,"FinishTime":%q`, now.Add(365*24*time.Hour).UTC().Format(time.RFC3339)))
+	p := probeRepository(t.Context(), w.spec(walgPrefix, aretev1alpha1.BackupFormatWalg), fakeCreds)
+	if p.LastSuccessfulBackup == nil || !p.LastSuccessfulBackup.Time.Equal(uploaded) ||
+		p.LatestBackup == nil || !p.LatestBackup.CreatedAt.Time.Equal(uploaded) {
+		t.Fatalf("last backup = %v, latest = %+v, want %s", p.LastSuccessfulBackup, p.LatestBackup, uploaded)
+	}
+	br := w.walgBR()
+	applyProbeToStatus(&br.Status, p)
+	wantCond(t, backupCurrentCondition(br, p, now), metav1.ConditionFalse, aretev1alpha1.ReasonBackupLagExceeded)
 }
 
 func TestWalgSentinel_FailuresAreErrors(t *testing.T) {

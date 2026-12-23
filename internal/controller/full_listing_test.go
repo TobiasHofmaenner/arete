@@ -182,6 +182,42 @@ func TestInventoryDue(t *testing.T) {
 			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+
+	// The same when status does not say when it was (an older CRD).
+	unknownTime := &aretev1alpha1.InventoryStatus{ObjectCount: 5}
+	for ago, want := range map[time.Duration]bool{
+		time.Hour: false, 9 * time.Hour: true, -time.Minute: false, -365 * 24 * time.Hour: true,
+	} {
+		r.lastListings.Store(br.Name, lastListing{at: now.Add(-ago), generation: br.Generation})
+		if got := r.inventoryDue(br, unknownTime, now); got != want {
+			t.Errorf("listed %s ago according to memory: due = %v, want %v", ago, got, want)
+		}
+	}
+}
+
+// A clock that was ahead leaves an inventory from the future behind once it is
+// set right. It must not count as current until that time has come.
+func TestReconcile_InventoryFromTheFuture(t *testing.T) {
+	f := newFakeS3(t)
+	f.put("tenant/ahead/snapshots/aaa", "x", time.Now())
+	br := listingRepository(f, "ahead")
+	br.Status.ObservedInventory = inventoryOf(time.Now().Add(365*24*time.Hour), 42)
+	r := startController(t, br)
+
+	// Its turn has not come yet: the numbers stay, their time is not known.
+	r.listings.start(someoneElse)
+	got := probe(t.Context(), t, r, br.Name)
+	if objectCount(got) != 42 || got.Status.ObservedInventory.ObservedAt != nil {
+		t.Errorf("inventory = %+v, want 42 objects without a time", got.Status.ObservedInventory)
+	}
+	if at := gaugeValue(t, aretemetrics.InventoryTimestamp.WithLabelValues(br.Name, "restic")); at != 0 {
+		t.Errorf("exported time = %v, want 0, which raises the alert for an outdated inventory", at)
+	}
+	r.listings.leave(someoneElse)
+	got = probe(t.Context(), t, r, br.Name)
+	if at := got.Status.ObservedInventory.ObservedAt; objectCount(got) != 1 || at == nil || time.Since(at.Time).Abs() > time.Minute {
+		t.Errorf("the inventory was not renewed: %+v", got.Status.ObservedInventory)
+	}
 }
 
 // ----- the walk -----

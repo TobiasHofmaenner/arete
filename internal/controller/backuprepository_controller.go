@@ -1425,6 +1425,8 @@ func computeSizeWithinBudget(br *aretev1alpha1.BackupRepository) *metav1.Conditi
 // computeBackupCurrent applies the lag check: True iff
 // claimedLastSuccessfulBackup is within spec.maxBackupLag of now.
 // False with RepositoryEmpty if no backup has been detected at all.
+// Unknown if its time lies in the future: such a backup would stay "current"
+// until then, however long ago it was made.
 func computeBackupCurrent(br *aretev1alpha1.BackupRepository, now time.Time) *metav1.Condition {
 	last := br.Status.ClaimedLastSuccessfulBackup
 	if last == nil {
@@ -1432,6 +1434,11 @@ func computeBackupCurrent(br *aretev1alpha1.BackupRepository, now time.Time) *me
 			aretev1alpha1.ReasonRepositoryEmpty,
 			"no backup detected in repository",
 		)
+	}
+	if forceTimestampInFuture(last.Time, now) {
+		return condUnknown(aretev1alpha1.ReasonBackupTimeInFuture, fmt.Sprintf(
+			"the most recent backup is dated %s, which is in the future: the clock of the store or of arete is wrong, "+
+				"so the age of the backup is not known", stamp(last.Time)))
 	}
 	lag := now.Sub(last.Time)
 	if lag <= br.Spec.MaxBackupLag.Duration {

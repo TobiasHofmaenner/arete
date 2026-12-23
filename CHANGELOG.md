@@ -136,6 +136,8 @@ of the GitHub release.
 - A store that stops answering is reported within one probe. A listing or a
   download ends when nothing arrives for two minutes, and small requests end after
   30 seconds in all. Every reconcile has a time limit.
+- `BackupCurrent` is `Unknown` with the reason `BackupTimeInFuture` when the store
+  dates the newest backup more than five minutes ahead. It was `True`.
 
 ### Fixed
 
@@ -154,6 +156,9 @@ of the GitHub release.
 - A store that stopped in the middle of a wal-g sentinel, or a validator log that
   never ended, blocked a worker without a limit. The repository kept its last
   status meanwhile, and a few of them could stop all probes.
+- The finish time in a wal-g sentinel comes from the clock of the database host. If
+  that was ahead, `BackupCurrent` stayed `True` however old the backup was. The time
+  of the upload counts now if it is earlier.
 - An inventory of zero objects is checked again on every probe, so a repository
   that has received data no longer counts as empty until the next inventory.
 - A sampled retrieval (E3) of a wal-g repository accepted any file that was not

@@ -418,6 +418,11 @@ func readWalgSentinel(
 
 	version := fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
 	createdAt := parseWalgTime(s.FinishTime, newest.completed)
+	// wal-g uploads the sentinel after the backup has finished. A later finish
+	// time comes from a wrong clock on the database host.
+	if newest.completed.Before(createdAt) {
+		createdAt = newest.completed
+	}
 	ts := metav1.NewTime(createdAt)
 
 	latest := &aretev1alpha1.LatestBackupStatus{

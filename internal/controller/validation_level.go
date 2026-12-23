@@ -404,6 +404,9 @@ func discardFutureResults(br *aretev1alpha1.BackupRepository, now time.Time) {
 	forget(&st.VerifiedLastSuccessfulSampledRetrievalAt)
 	forget(&st.LastForceRevalidatedAt)
 	forget(&st.LastForcedE4At)
+	if st.ObservedInventory != nil {
+		forget(&st.ObservedInventory.ObservedAt) // of unknown age, so it is taken again
+	}
 
 	// E4 may have been started by hand, and nothing would repeat it. Count
 	// its age from now instead of dropping the result.
