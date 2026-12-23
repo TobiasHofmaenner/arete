@@ -410,23 +410,20 @@ func jobHoldsSlot(j *batchv1.Job) bool {
 
 // waitingSince returns when a run that has to start now became due.
 //
-// last is the end of the previous run of the level. For a level that never
-// ran, the transition time of its condition is used: it was set to Unknown
+// For a level that never ran, the transition time of its condition is used: it was set to Unknown
 // when the level was enabled. A level that was Unknown already when the
 // location changed is due since that change. The start time of the controller
 // is never used, so a restart does not reset the wait. forcedAt is the time in
 // the annotation when the run was asked for by hand and is not due by its
 // schedule.
 func waitingSince(
-	br *aretev1alpha1.BackupRepository, l validationLevel, last *metav1.Time, forcedAt, now time.Time,
+	br *aretev1alpha1.BackupRepository, l validationLevel, forcedAt, now time.Time,
 ) time.Time {
-	if last != nil {
-		if l.interval != nil {
-			if due := last.Add(l.interval.Duration); !due.After(now) {
-				return due
-			}
-		}
+	switch at, _ := l.dueAt(); {
+	case !l.due(now):
 		return forcedAt
+	case l.lastRun != nil:
+		return at
 	}
 	since := now
 	if c := apimeta.FindStatusCondition(br.Status.Conditions, l.condition); c != nil {
@@ -459,15 +456,10 @@ func publishWaits(br *aretev1alpha1.BackupRepository, waits map[string]*validati
 // wait must be as visible as any other.
 func waitsForCredentials(br *aretev1alpha1.BackupRepository, now time.Time, cause error) map[string]*validationWait {
 	waits := map[string]*validationWait{}
-	due := map[string]bool{
-		labelLevelE2: shouldSpawnE2(br, e2Level(br).lastRun, now),
-		labelLevelE3: shouldSpawnE3(br, e3Level(br).lastRun, now),
-		labelLevelE4: shouldSpawnE4(br, e4Level(br).lastRun, now),
-	}
 	for _, l := range validationLevels(br) {
-		if due[l.name] {
+		if l.due(now) {
 			waits[l.name] = &validationWait{
-				since:  waitingSince(br, l, l.lastRun, now, now),
+				since:  waitingSince(br, l, now, now),
 				reason: waitCredentialsUnavailable,
 				detail: cause.Error(),
 			}

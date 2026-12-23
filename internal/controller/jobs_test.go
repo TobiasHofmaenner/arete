@@ -187,6 +187,7 @@ func TestValidationJobs_OnlyOwnedJobsCount(t *testing.T) {
 	now := time.Now()
 	br := jobTestRepository()
 	br.Status.VerifiedLastValidationAt = mtime(now.Add(-time.Hour))
+	br.Status.VerifiedLastSuccessfulValidationAt = br.Status.VerifiedLastValidationAt
 	// Same labels, but not controlled by this BackupRepository: created by
 	// someone else in the namespace, or left over from a deleted object.
 	r := jobTestReconciler(t, finishedJob("e2-foreign", labelLevelE2, nil, now.Add(-2*time.Minute), true))
@@ -327,23 +328,43 @@ func TestValidatorEnv(t *testing.T) {
 	})
 }
 
-func TestLatestCompletion(t *testing.T) {
+func TestLevelAfterJobs(t *testing.T) {
 	now := time.Now()
 	br := jobTestRepository()
 	older, newer := now.Add(-time.Hour), now.Add(-time.Minute)
-	jobs := []batchv1.Job{*finishedJob("a", labelLevelE2, br, newer, true)}
+	jobs := func(good bool) []batchv1.Job {
+		return []batchv1.Job{*finishedJob("a", labelLevelE2, br, newer, good)}
+	}
+	recorded := func(at time.Time) validationLevel {
+		return validationLevel{lastRun: mtime(at), lastSuccess: mtime(at)}
+	}
 
-	if got := latestCompletion(nil, nil); got != nil {
-		t.Errorf("nothing known: got %v", got)
+	if got := (validationLevel{}).afterJobs(nil); got.lastRun != nil {
+		t.Errorf("nothing known: got %v", got.lastRun)
 	}
-	if got := latestCompletion(mtime(older), nil); !got.Time.Equal(older) {
-		t.Errorf("no Jobs: got %v, want the recorded time", got)
+	if got := recorded(older).afterJobs(nil); !got.lastRun.Time.Equal(older) {
+		t.Errorf("no Jobs: got %v, want the recorded time", got.lastRun)
 	}
-	if got := latestCompletion(mtime(older), jobs); got.Sub(newer).Abs() > time.Second {
-		t.Errorf("a newer finished Job must win: got %v, want %v", got, newer)
+	if got := recorded(older).afterJobs(jobs(true)); got.lastRun.Sub(newer).Abs() > time.Second || !got.lastRunSucceeded() {
+		t.Errorf("a newer good Job must win: %v, %v", got.lastRun, got.lastSuccess)
 	}
-	if got := latestCompletion(mtime(now), jobs); got.Sub(now).Abs() > time.Second {
-		t.Errorf("a newer recorded time must win: got %v, want %v", got, now)
+	if got := recorded(older).afterJobs(jobs(false)); got.lastRun.Sub(newer).Abs() > time.Second || got.lastRunSucceeded() {
+		t.Errorf("a newer failed Job is a run, but not a good one: %v, %v", got.lastRun, got.lastSuccess)
+	}
+	if got := recorded(now).afterJobs(jobs(true)); got.lastRun.Sub(now).Abs() > time.Second {
+		t.Errorf("a newer recorded time must win: got %v, want %v", got.lastRun, now)
+	}
+}
+
+func TestJobCompletionTime(t *testing.T) {
+	created, failed := t0, t0.Add(29*time.Minute)
+	j := finishedJob("a", labelLevelE2, nil, created, false)
+	if got := jobCompletionTime(j); !got.Equal(created) {
+		t.Errorf("nothing says when it failed: got %v", got)
+	}
+	j.Status.Conditions[0].LastTransitionTime = metav1.NewTime(failed)
+	if got := jobCompletionTime(j); !got.Equal(failed) {
+		t.Errorf("got %v, want the time of the condition, %v", got, failed)
 	}
 }
 

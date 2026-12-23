@@ -123,6 +123,10 @@ of the GitHub release.
   apart: `RepositoryLocked` when restic could not lock the repository (exit code
   11), `S3Unreachable` when a probe during or right after the run could not reach
   the store. Both were reported as `False`.
+- A validation that did not end with a good result is repeated after an hour (a
+  full retrieval with an interval: after a day) instead of after a whole
+  interval. The pause doubles while there is no good result, up to the interval.
+  A full retrieval without `fullRetrievalInterval` is never repeated.
 - No validation Job is started while the probe cannot reach the store. The run
   waits with the reason `S3Unreachable`.
 - When the spec points at another repository, the results of the old one are

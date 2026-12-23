@@ -356,9 +356,9 @@ func TestLevels_JobCannotBeCreated(t *testing.T) {
 	})
 }
 
-// A run that was stopped counts as a run (the next one waits for the
-// interval); a Job whose validator never started does not, so the level is
-// tried again as soon as that Job is gone.
+// A run that was stopped counts as a run (the next one waits, see dueAt); a Job
+// whose validator never started does not, so the level is tried again as soon
+// as that Job is gone.
 func TestProcessE2_PacingAfterNoAnswer(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
@@ -374,7 +374,7 @@ func TestProcessE2_PacingAfterNoAnswer(t *testing.T) {
 		wantCond(t, out.completedResult, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationDeadlineExceeded)
 		recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out.levelOutcome)
 
-		// The Job is gone; the interval has not elapsed.
+		// The Job is gone; an hour has not elapsed.
 		r := jobTestReconciler(t)
 		r.processE2(ctx, br, time.Time{}, false, true)
 		if n := countJobs(t, r); n != 0 {

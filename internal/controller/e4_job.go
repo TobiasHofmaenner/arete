@@ -49,18 +49,6 @@ const labelTriggerSource = "arete.arete.io/trigger-source"
 // can take much longer than E2/E3's 10-minute window.
 const e4ActiveDeadline = 1 * time.Hour
 
-// shouldSpawnE4 returns true when E4 is enabled (fullRetrievalInterval
-// non-nil) AND the cycle has elapsed since the last completed E4 run.
-func shouldSpawnE4(br *aretev1alpha1.BackupRepository, lastE4 *metav1.Time, now time.Time) bool {
-	if br.Spec.FullRetrievalInterval == nil {
-		return false
-	}
-	if lastE4 == nil {
-		return true
-	}
-	return now.Sub(lastE4.Time) >= br.Spec.FullRetrievalInterval.Duration
-}
-
 // listE4Jobs returns all E4 Jobs for the BackupRepository.
 func (r *BackupRepositoryReconciler) listE4Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,

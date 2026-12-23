@@ -27,24 +27,11 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
 
 const labelLevelE3 = "e3"
-
-// shouldSpawnE3 returns true when E3 is enabled (sampledRetrievalInterval
-// non-nil) AND the cycle has elapsed since the last completed E3 run.
-func shouldSpawnE3(br *aretev1alpha1.BackupRepository, lastE3 *metav1.Time, now time.Time) bool {
-	if br.Spec.SampledRetrievalInterval == nil {
-		return false
-	}
-	if lastE3 == nil {
-		return true
-	}
-	return now.Sub(lastE3.Time) >= br.Spec.SampledRetrievalInterval.Duration
-}
 
 // listE3Jobs returns all E3 Jobs for the BackupRepository.
 func (r *BackupRepositoryReconciler) listE3Jobs(

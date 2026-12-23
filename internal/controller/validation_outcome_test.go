@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -46,6 +47,53 @@ func (l *lifecycle) runs(level, result string) int {
 		}
 	}
 	return n
+}
+
+// pass moves everything recorded in status into the past, as if the given time
+// had passed, and deletes the finished Jobs like their TTL does.
+func (l *lifecycle) pass(d time.Duration) {
+	l.t.Helper()
+	l.deleteJobs()
+	br := l.get()
+	st := &br.Status
+	times := []*metav1.Time{
+		st.LastProbedAt, st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt,
+		st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt,
+		st.VerifiedLastSuccessfulFullRetrievalAt,
+	}
+	if st.LastFullRetrieval != nil {
+		times = append(times, &st.LastFullRetrieval.CompletedAt)
+	}
+	for i := range st.Conditions {
+		times = append(times, &st.Conditions[i].LastTransitionTime)
+	}
+	for _, t := range times {
+		if t != nil {
+			*t = metav1.NewTime(t.Add(-d))
+		}
+	}
+	if err := l.r.Status().Update(context.Background(), br); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+// A rejection that had a passing cause must not stand for a whole interval.
+func TestReconcile_RejectedRepositoryIsValidatedAgainSoon(t *testing.T) {
+	l := startLifecycle(t, e2Only("again", time.Now().Add(-7*time.Hour)))
+	l.reconcile()
+	l.finish(labelLevelE2, 1, "Fatal: unable to open repository")
+	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionMetadataValid),
+		metav1.ConditionFalse, aretev1alpha1.ReasonMetadataValidationFailed)
+
+	l.pass(50 * time.Minute)
+	l.reconcile()
+	if n := countJobs(t, l.r); n != 0 {
+		t.Fatalf("started again after less than an hour: %d Jobs", n)
+	}
+	l.pass(11 * time.Minute)
+	l.reconcile()
+	l.finish(labelLevelE2, 0, "[]")
+	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
 }
 
 func TestReconcile_LockedRepositoryIsNotRejected(t *testing.T) {

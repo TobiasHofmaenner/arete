@@ -94,6 +94,8 @@ For each validation level there are two times: when the last run finished, whate
 
 **What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, and when a probe during or right after the run could not reach the store. Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
 
+**Repeats.** A run that did not end with a good result is repeated before the interval is over: E2 and E3 after an hour, a scheduled E4 after a day. That corrects a `False` with a passing cause and confirms a real one. As long as the level has no good result, the pause doubles from run to run, up to the interval. While the last good result is still valid, a run started by hand that gave no answer does not bring the next scheduled run forward. Without `fullRetrievalInterval` a full retrieval is never repeated by itself.
+
 A refused Job is reported at once. A pod gets ten minutes to start before the condition changes, so a short wait for a node or an image does not show. The same applies to a pod that replaces an evicted one.
 
 A run that is due and waits for its turn (see [Validation Jobs](#validation-jobs)) changes nothing until the last result expires.

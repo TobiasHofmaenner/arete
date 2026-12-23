@@ -394,3 +394,87 @@ func TestValidUntil(t *testing.T) {
 		t.Error("without a good result there is nothing that could expire")
 	}
 }
+
+func TestDueAt(t *testing.T) {
+	const day = 24 * time.Hour
+	hours := func(h float64) *metav1.Time { return mtime(t0.Add(time.Duration(h * float64(time.Hour)))) }
+	every := func(d time.Duration) *metav1.Duration { return &metav1.Duration{Duration: d} }
+
+	// Times are in hours after t0.
+	cases := map[string]struct {
+		level validationLevel
+		want  float64
+	}{
+		"a good result": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(1), lastSuccess: hours(1)}, 7},
+		"rejected for the first time": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(6), lastSuccess: hours(0), notGoodSince: hours(6.01)}, 7},
+		"rejected for two hours": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(8), lastSuccess: hours(0), notGoodSince: hours(6)}, 10},
+		"rejected for days": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(100), lastSuccess: hours(0), notGoodSince: hours(6)}, 106},
+		"rejected, never proven good": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(1), notGoodSince: hours(1)}, 2},
+		"no answer, the last proof is still valid": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(6.5), lastSuccess: hours(0)}, 7.5},
+		"no answer from a run by hand, the scheduled one is not due yet": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(2), lastSuccess: hours(0)}, 6},
+		"no answer from a run by hand just before the scheduled one": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(5.5), lastSuccess: hours(0)}, 6.5},
+		"never more often than the interval": {
+			validationLevel{interval: every(30 * time.Minute), lastRun: hours(1), notGoodSince: hours(1)}, 1.5},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tc.level.retryPause = time.Hour
+			at, ok := tc.level.dueAt()
+			if want := hours(tc.want).Time; !ok || !at.Equal(want) {
+				t.Errorf("due at %v (%v), want %v", at, ok, want)
+			}
+		})
+	}
+
+	t.Run("a level that never ran is due", func(t *testing.T) {
+		if !(validationLevel{interval: every(time.Hour)}).due(t0) {
+			t.Error("not due")
+		}
+	})
+
+	t.Run("a full retrieval by hand is never repeated", func(t *testing.T) {
+		br := provenAt(t0)
+		br.Status.VerifiedLastSuccessfulFullRetrievalAt = nil
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, condFalse(aretev1alpha1.ReasonFullRetrievalFailed, "x"))
+		if e4Level(br).due(t0.Add(365 * day)) {
+			t.Error("due without fullRetrievalInterval")
+		}
+	})
+
+	// The traffic of a repository that is rejected every time.
+	t.Run("the pause grows", func(t *testing.T) {
+		br := provenAt(t0)
+		br.Spec.SampledRetrievalInterval, br.Spec.FullRetrievalInterval = every(7*day), every(30*day)
+		for _, tc := range []struct {
+			level   validationLevel
+			most    int
+			atLeast time.Duration
+		}{{e3Level(br), 9, time.Hour}, {e4Level(br), 6, day}} {
+			l, runs := tc.level, 0
+			first := t0.Add(l.interval.Duration)
+			l.lastRun, l.notGoodSince = mtime(first), mtime(first)
+			for {
+				next, _ := l.dueAt()
+				if next.Sub(l.lastRun.Time) < tc.atLeast {
+					t.Fatalf("%s is repeated after %v", l.name, next.Sub(l.lastRun.Time))
+				}
+				if next.After(first.Add(l.interval.Duration)) {
+					break
+				}
+				l.lastRun = mtime(next)
+				runs++
+			}
+			if runs < 3 || runs > tc.most {
+				t.Errorf("%s was repeated %d times within one interval, want 3 to %d", l.name, runs, tc.most)
+			}
+		}
+	})
+}

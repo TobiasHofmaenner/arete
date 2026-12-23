@@ -191,7 +191,8 @@ spec:
                 description: |-
                   fullRetrievalInterval is how often the E4 (full retrieval) performance-
                   test Job runs on a schedule. Optional — setting it enables recurring
-                  E4 cycles. Bounded to [1d, 30d] when set. Per the 'E4 is on-demand
+                  E4 cycles. Bounded to [1d, 30d] when set. A run without a good result is
+                  repeated after a day, then with a growing pause. Per the 'E4 is on-demand
                   only' design rule (memory: feedback_arete_e4_on_demand), this should
                   stay unset for per-tenant defaults; trigger ad-hoc runs via the
                   arete.io/force-e4 annotation instead.

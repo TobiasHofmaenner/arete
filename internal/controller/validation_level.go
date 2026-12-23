@@ -45,25 +45,34 @@ type validationLevel struct {
 	interval  *metav1.Duration // nil: runs only when started by hand
 	deadline  time.Duration    // of the level's Job
 
+	// retryPause is the shortest pause before a run that did not end with a
+	// good result is repeated.
+	retryPause time.Duration
+
 	lastRun     *metav1.Time // whatever the outcome
 	lastSuccess *metav1.Time
+	// notGoodSince is when the condition stopped being True, nil if it is True
+	// or absent.
+	notGoodSince *metav1.Time
 }
 
 func e2Level(br *aretev1alpha1.BackupRepository) validationLevel {
 	return validationLevel{
 		name: labelLevelE2, condition: aretev1alpha1.ConditionMetadataValid,
-		interval: &br.Spec.MetadataValidationInterval, deadline: jobActiveDeadline,
-		lastRun:     br.Status.VerifiedLastValidationAt,
-		lastSuccess: br.Status.VerifiedLastSuccessfulValidationAt,
+		interval: &br.Spec.MetadataValidationInterval, deadline: jobActiveDeadline, retryPause: time.Hour,
+		notGoodSince: notGoodSince(br, aretev1alpha1.ConditionMetadataValid),
+		lastRun:      br.Status.VerifiedLastValidationAt,
+		lastSuccess:  br.Status.VerifiedLastSuccessfulValidationAt,
 	}
 }
 
 func e3Level(br *aretev1alpha1.BackupRepository) validationLevel {
 	return validationLevel{
 		name: labelLevelE3, condition: aretev1alpha1.ConditionSampledIntegrityValid,
-		interval: br.Spec.SampledRetrievalInterval, deadline: jobActiveDeadline,
-		lastRun:     br.Status.VerifiedLastSampledRetrievalAt,
-		lastSuccess: br.Status.VerifiedLastSuccessfulSampledRetrievalAt,
+		interval: br.Spec.SampledRetrievalInterval, deadline: jobActiveDeadline, retryPause: time.Hour,
+		notGoodSince: notGoodSince(br, aretev1alpha1.ConditionSampledIntegrityValid),
+		lastRun:      br.Status.VerifiedLastSampledRetrievalAt,
+		lastSuccess:  br.Status.VerifiedLastSuccessfulSampledRetrievalAt,
 	}
 }
 
@@ -71,12 +80,23 @@ func e4Level(br *aretev1alpha1.BackupRepository) validationLevel {
 	l := validationLevel{
 		name: labelLevelE4, condition: aretev1alpha1.ConditionFullRetrievalCompleted,
 		interval: br.Spec.FullRetrievalInterval, deadline: e4ActiveDeadline,
-		lastSuccess: br.Status.VerifiedLastSuccessfulFullRetrievalAt,
+		// It can move terabytes. A day is also the shortest interval allowed.
+		retryPause:   24 * time.Hour,
+		notGoodSince: notGoodSince(br, aretev1alpha1.ConditionFullRetrievalCompleted),
+		lastSuccess:  br.Status.VerifiedLastSuccessfulFullRetrievalAt,
 	}
 	if br.Status.LastFullRetrieval != nil {
 		l.lastRun = &br.Status.LastFullRetrieval.CompletedAt
 	}
 	return l
+}
+
+func notGoodSince(br *aretev1alpha1.BackupRepository, condition string) *metav1.Time {
+	c := apimeta.FindStatusCondition(br.Status.Conditions, condition)
+	if c == nil || c.Status == metav1.ConditionTrue {
+		return nil
+	}
+	return &c.LastTransitionTime
 }
 
 func validationLevels(br *aretev1alpha1.BackupRepository) []validationLevel {
@@ -87,6 +107,66 @@ func validationLevels(br *aretev1alpha1.BackupRepository) []validationLevel {
 // good.
 func (l validationLevel) lastRunSucceeded() bool {
 	return l.lastRun != nil && l.lastSuccess != nil && !l.lastSuccess.Before(l.lastRun)
+}
+
+// afterJobs returns the level as it is after the newest finished Job in jobs.
+//
+// The "is a run due?" check must use it. Status is only patched at the end of
+// a reconcile, so in the reconcile that reads a finished Job the recorded time
+// is still the previous run's: checking against it started a second Job
+// straight after every first one.
+func (l validationLevel) afterJobs(jobs []batchv1.Job) validationLevel {
+	job := pickLatestCompletedJob(jobs)
+	if job == nil {
+		return l
+	}
+	done := metav1.NewTime(jobCompletionTime(job))
+	if l.lastRun != nil && !done.After(l.lastRun.Time) {
+		return l
+	}
+	l.lastRun = &done
+	if jobSucceeded(job) {
+		l.lastSuccess = &done
+	}
+	return l
+}
+
+// dueAt returns when the level has to run again. ok is false when it has no
+// interval: it is then started by hand only, whatever its last run said.
+//
+// A good result is renewed after the interval. A run that gave another result
+// is repeated earlier: that confirms a rejection, corrects one that had a
+// passing cause arete did not see, and replaces a missing answer. The pause
+// is as long as the level has gone without a good result, at least retryPause
+// and at most the interval, so it doubles from run to run. While the last good
+// result is still valid, a run by hand that gave no answer does not bring the
+// schedule forward.
+func (l validationLevel) dueAt() (at time.Time, ok bool) {
+	switch {
+	case l.interval == nil:
+		return time.Time{}, false
+	case l.lastRun == nil:
+		return time.Time{}, true
+	case l.lastRunSucceeded():
+		return l.lastRun.Add(l.interval.Duration), true
+	}
+	pause := l.retryPause
+	if l.notGoodSince != nil {
+		pause = max(pause, l.lastRun.Sub(l.notGoodSince.Time))
+	}
+	at = l.lastRun.Add(min(pause, l.interval.Duration))
+	if l.notGoodSince == nil && l.lastSuccess != nil {
+		if scheduled := l.lastSuccess.Add(l.interval.Duration); scheduled.After(at) {
+			at = scheduled
+		}
+	}
+	return at, true
+}
+
+// due reports whether the level has to run now by its schedule.
+func (l validationLevel) due(now time.Time) bool {
+	at, ok := l.dueAt()
+	return ok && !at.After(now)
 }
 
 // acceptedWait is how long a due validation may wait for its turn before that

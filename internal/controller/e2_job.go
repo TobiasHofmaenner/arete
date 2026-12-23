@@ -45,35 +45,6 @@ const (
 	labelLevelE2   = "e2"
 )
 
-// shouldSpawnE2 returns true if metadataValidationInterval has elapsed
-// since the last E2 run finished — or if no E2 has run at all. lastE2 must
-// include a run ingested in the current reconcile (see latestCompletion).
-func shouldSpawnE2(br *aretev1alpha1.BackupRepository, lastE2 *metav1.Time, now time.Time) bool {
-	if lastE2 == nil {
-		return true
-	}
-	return now.Sub(lastE2.Time) >= br.Spec.MetadataValidationInterval.Duration
-}
-
-// latestCompletion returns the later of the recorded completion time and the
-// completion time of the newest finished Job in jobs.
-//
-// The "is a run due?" check must use it. Status is only patched at the end
-// of a reconcile, so in the reconcile that ingests a finished Job the
-// recorded time is still the previous run's: checking against it started a
-// second Job straight after every first one.
-func latestCompletion(recorded *metav1.Time, jobs []batchv1.Job) *metav1.Time {
-	latest := pickLatestCompletedJob(jobs)
-	if latest == nil {
-		return recorded
-	}
-	done := metav1.NewTime(jobCompletionTime(latest))
-	if recorded != nil && !done.After(recorded.Time) {
-		return recorded
-	}
-	return &done
-}
-
 // listValidationJobs returns the validation Jobs arete spawned for br at the
 // given level, or at every level when level is "".
 //
@@ -160,11 +131,16 @@ func jobFailed(j *batchv1.Job) bool {
 	return false
 }
 
-// jobCompletionTime returns when a Job finished (success or failure).
-// Falls back to creationTimestamp if completionTime is unset on a failed Job.
+// jobCompletionTime returns when a Job finished (success or failure). A
+// failed Job has no completionTime, its condition says when it failed.
 func jobCompletionTime(j *batchv1.Job) time.Time {
 	if j.Status.CompletionTime != nil {
 		return j.Status.CompletionTime.Time
+	}
+	for _, c := range j.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
 	}
 	return j.CreationTimestamp.Time
 }

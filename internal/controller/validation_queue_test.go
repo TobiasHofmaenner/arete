@@ -49,6 +49,7 @@ func namedRepository(name string, overdue time.Duration) *aretev1alpha1.BackupRe
 	br.Spec.SampledRetrievalInterval = nil
 	br.Status.VerifiedLastValidationAt = mtime(
 		time.Now().Add(-overdue - br.Spec.MetadataValidationInterval.Duration))
+	br.Status.VerifiedLastSuccessfulValidationAt = br.Status.VerifiedLastValidationAt
 	return br
 }
 
@@ -475,7 +476,9 @@ func TestWaitingSince(t *testing.T) {
 	br := jobTestRepository()
 	forcedAt := now.Add(-5 * time.Minute)
 	since := func(last *metav1.Time) time.Time {
-		return waitingSince(br, e2Level(br), last, forcedAt, now)
+		l := e2Level(br)
+		l.lastRun, l.lastSuccess = last, last
+		return waitingSince(br, l, forcedAt, now)
 	}
 	if got := since(mtime(now.Add(-8 * time.Hour))); got.Sub(now.Add(-2*time.Hour)).Abs() > time.Second {
 		t.Errorf("due by schedule: got %v", got)
@@ -485,6 +488,11 @@ func TestWaitingSince(t *testing.T) {
 	}
 	if got := since(nil); !got.Equal(now) {
 		t.Errorf("first reconcile of a new repository: got %v", got)
+	}
+	repeated := e2Level(br)
+	repeated.lastRun = mtime(now.Add(-90 * time.Minute))
+	if got := waitingSince(br, repeated, forcedAt, now); got.Sub(now.Add(-30*time.Minute)).Abs() > time.Second {
+		t.Errorf("a run without a good result is repeated after an hour: got %v", got)
 	}
 	// Never ran: the wait began when the condition was first set to Unknown,
 	// however often the controller has been restarted since.

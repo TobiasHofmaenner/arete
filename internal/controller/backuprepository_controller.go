@@ -793,16 +793,15 @@ func (r *BackupRepositoryReconciler) processE2(
 		return cond
 	})
 
-	// Spawn a new Job if due and none currently running. Both checks use
-	// the newest finished run, including one ingested just above: status is
-	// not patched yet, and checking against it re-ran every validation.
-	lastE2 := latestCompletion(br.Status.VerifiedLastValidationAt, jobs)
-	force = force && !levelVerifiedAfter(lastE2, forceTS)
+	// Spawn a new Job if due and none currently running. Both checks count the
+	// run that was read just above.
+	l = l.afterJobs(jobs)
+	force = force && !levelVerifiedAfter(l.lastRun, forceTS)
 	now := time.Now()
-	wanted := force || shouldSpawnE2(br, lastE2, now)
+	wanted := force || l.due(now)
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since := waitingSince(br, l, lastE2, forceTS, now)
+		since := waitingSince(br, l, forceTS, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
 			_, err := r.spawnE2Job(ctx, br)
 			return err
@@ -838,13 +837,13 @@ func (r *BackupRepositoryReconciler) processE3(
 		return r.ingestE3Result(ctx, br, job)
 	})
 
-	lastE3 := latestCompletion(br.Status.VerifiedLastSampledRetrievalAt, jobs)
-	force = force && !levelVerifiedAfter(lastE3, forceTS)
+	l = l.afterJobs(jobs)
+	force = force && !levelVerifiedAfter(l.lastRun, forceTS)
 	now := time.Now()
-	wanted := force || shouldSpawnE3(br, lastE3, now)
+	wanted := force || l.due(now)
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since := waitingSince(br, l, lastE3, forceTS, now)
+		since := waitingSince(br, l, forceTS, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out, func() error {
 			_, err := r.spawnE3Job(ctx, br, list)
 			return err
@@ -922,15 +921,12 @@ func (r *BackupRepositoryReconciler) processE4(
 	}
 
 	now := time.Now()
-	lastE4 := latestCompletion(l.lastRun, jobs)
-	scheduledDue := shouldSpawnE4(br, lastE4, now)
-	wanted := scheduledDue || forceNeeded
+	l = l.afterJobs(jobs)
+	wanted := l.due(now) || forceNeeded
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
-		if scheduledDue {
-			since = waitingSince(br, l, lastE4, since, now)
-		}
+		forcedAt, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
+		since := waitingSince(br, l, forcedAt, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
 			_, err := r.spawnE4Job(ctx, br, forceNeeded)
 			return err
