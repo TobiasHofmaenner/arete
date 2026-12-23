@@ -61,9 +61,9 @@ Every status field is prefixed by what arete actually knows:
 
 So consumers can tell what's authoritative vs. what's just claimed.
 
-For each validation level there are two times: when the last run finished, whatever its outcome, and when a run last proved the repository good.
+For each validation level there are two times: when the last Job ended, whatever became of it (also if its validator never started), and when a run last proved the repository good.
 
-| Level | Last run | Last proven good |
+| Level | Last attempt | Last proven good |
 |---|---|---|
 | E2 | `verifiedLastValidationAt` | `verifiedLastSuccessfulValidationAt` |
 | E3 | `verifiedLastSampledRetrievalAt` | `verifiedLastSuccessfulSampledRetrievalAt` |
@@ -75,8 +75,8 @@ For each validation level there are two times: when the last run finished, whate
 
 `MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
 
-- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message and does not renew the proof (see Expiry below). Only a full retrieval whose result was lost replaces it (`ValidationResultLost`), because that run may have been a rejection.
-- **False**: a validator ran to its end and failed, and arete itself could read from the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
+- **True**: a validator proved the repository good, and that proof has not expired. Later runs that gave no answer are noted in the message (since when, and why the last one did not) and do not renew the proof.
+- **False**: a validator ran to its end and failed, and arete could read from the store at every probe during the run. This stays until a later run accepts the repository. Later runs that gave no answer are noted in the message; they do not replace the verdict.
 - **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
 
 | Reason (Unknown) | Meaning |
@@ -91,16 +91,26 @@ For each validation level there are two times: when the last run finished, whate
 | `ValidationDeadlineExceeded`, `ValidatorOutOfMemory`, `ValidationInterrupted` | The validator was stopped before it could answer |
 | `ValidatorVolumeFull` | The volume of a full retrieval was full when the validator failed: raise `fullRetrievalPVCSize` |
 | `RepositoryLocked` | restic gave up because another process held a lock on the repository (exit code 11) |
-| `S3Unreachable` | The validator failed while arete itself could not reach the store or read from it either |
+| `S3Unreachable` | The validator failed, and a probe since the start of the run could not reach the store or read from it either |
 | `SampledSegmentDeleted` | Retention deleted a WAL segment after E3 had chosen it, and no base backup needs it |
-| `ValidationResultLost` | A full retrieval was started, and its Job was gone before arete read the result |
+| `ValidationResultLost` | A validation Job failed and its pod is gone, or the Job of a full retrieval was gone before arete read the result |
 | `ValidationPending` | A new run is in progress after an attempt without an answer |
 
-**What a failed validator can mean.** wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error. It reports no answer when restic says with its exit code that the repository is locked, when the validator was stopped, when the volume of a full retrieval was full (less than 64 MiB free) when it failed, when a probe during the run could not reach the store or the probe right after it could not read from it, and when retention deleted a sampled WAL segment before it was fetched (arete looks at the store itself: a missing segment that a base backup still needs is a rejection). Every other failure is a rejection, so a short fault that only the validator met is reported as `False` as well. The message quotes the last line the validator printed.
+The reasons from `ValidationJobRefused` to `ValidationResultLost` can also be the reason in the note.
 
-**Repeats.** A run that did not end with a good result is repeated before the interval is over: E2 and E3 after an hour, a scheduled E4 after a day. That corrects a `False` with a passing cause and confirms a real one. As long as the level has no good result, the pause doubles from run to run, up to the interval. While the last good result is still valid, a run started by hand that gave no answer does not bring the next scheduled run forward. Without `fullRetrievalInterval` a full retrieval is never repeated by itself.
+**Runs without a good result.** What such a run changes depends on what it can mean:
 
-A refused Job is reported at once. A pod gets ten minutes to start before the condition changes, so a short wait for a node or an image does not show. The same applies to a pod that replaces an evicted one.
+| What happened | A good result that has not expired |
+|---|---|
+| The run did not finish or never started: Job refused, image or volume missing, deadline, eviction, out of memory, volume full, repository locked | Stays, with the note |
+| The validator failed, or may have failed, and arete cannot say whether the repository is the reason (`S3Unreachable`, `ValidationResultLost`) | Stays, with the note, and the run is repeated. A full retrieval without `fullRetrievalInterval` is not repeated, so its condition becomes Unknown at once |
+| The validator failed, and arete could read from the store at every probe since the start of the run | False |
+
+wal-g and restic end with the same exit code for a damaged repository and for an error on the way to it, for example a store that stopped answering or credentials without the necessary permission. arete does not guess from the text of the error, so a short fault that only the validator met is reported as `False` as well, until the repetition. Two failures it can explain: the volume of a full retrieval was full (less than 64 MiB and less than a tenth of it free), and retention deleted a sampled WAL segment before it was fetched. For the latter arete looks at the store itself: a missing segment that a base backup still needs is a rejection. If the store does not answer that question within five minutes, the failure counts as a rejection and the message says so. The message quotes the last line the validator printed.
+
+**Repeats.** Every Job that ended without a good result is repeated before the interval is over, also one whose validator never started and one that was started by hand: E2 and E3 after ten minutes, a scheduled E4 after a day. That corrects a `False` with a passing cause and confirms a real one. The pause is as long as the level has gone without a good result, so it doubles from run to run, up to the interval. Without `fullRetrievalInterval` a full retrieval is never repeated by itself.
+
+A pod gets ten minutes to start before arete reports that it does not, so a short wait for a node or an image does not show. The same applies to a pod that replaces an evicted one.
 
 A run that is due and waits for its turn (see [Validation Jobs](#validation-jobs)) changes nothing until the last result expires.
 
@@ -282,7 +292,7 @@ State derivation:
 arete makes no first decision, and `Decided` is False with reason `RepositoryUnproven`, as long as
 
 - the status of the `BackupRepository` does not describe the location and the generation of its current spec, for example because it was not probed yet. If this does not end with a probe, the CRDs in the cluster are older than arete,
-- the repository was proven good but that result expired, could not be renewed, or belongs to another location, the result of a full retrieval was lost, or `BackupComplete` is Unknown after `MetadataValid` was proven.
+- the repository was proven good but that result expired, could not be renewed, or belongs to another location, the result of a run was lost, or `BackupComplete` is Unknown after `MetadataValid` was proven.
 
 A decision made earlier stays as it is.
 
@@ -337,7 +347,7 @@ Every reconcile cycle publishes:
 
 | Metric | Type | Purpose |
 |---|---|---|
-| `arete_validation_runs_total{br,format,level,result}` | Counter | Runs per layer and outcome: `success`, `failure` (rejected), `incomplete` (stopped before an answer) |
+| `arete_validation_runs_total{br,format,level,result}` | Counter | Runs per layer and outcome: `success`, `failure` (rejected), `incomplete` (stopped before an answer, or never started) |
 | `arete_validation_duration_seconds{br,format,level}` | Histogram | Job-latency trending |
 | `arete_e4_throughput_bytes_per_sec{br,format}` | Gauge | RTO baseline |
 | `arete_e4_bytes_transferred{br,format}` | Gauge | Last full-retrieval volume |
@@ -362,22 +372,26 @@ A rejected E2 or E3 alerts after an hour, which leaves time for the first repeat
 
 E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owned by the `BackupRepository`.
 
-**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). What counts is how many existing repositories have a Job running, so Jobs that somebody else creates with a copied owner reference cannot use up the limit. The number is read from the API server before each start, so the limit also holds after a restart of the controller. When all slots are taken, a repository with a pending force annotation goes first, then the one that has waited longest. While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
+**How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). What counts is how many existing repositories have a Job running, so Jobs that somebody else creates with a copied owner reference cannot use up the limit. The number is read from the API server before each start, so the limit also holds after a restart of the controller. A Job whose validator has not started after ten minutes gives its slot back. If the validator starts after all, it runs in addition to the limit.
+
+When all slots are taken, a repository with a pending force annotation goes first, then the one whose last validation Job ended longest ago, at any level. A repository that cannot be validated therefore does not hold up the others. After an installation, when everything is due at once, the waiting repositories get their first E2 one after the other, then their first E3, then their first E4.
+
+While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
 
 | Reason | Meaning |
 |---|---|
-| `LimitReached` | All slots are in use, the free ones belong to repositories that have waited longer, or the running Jobs could not be counted |
+| `LimitReached` | All slots are in use, the free ones belong to repositories that go first, or the running Jobs could not be counted |
 | `RepositoryBusy` | Another validation of the same repository runs or comes first |
 | `ListingPending` | A sampled retrieval of a wal-g repository needs a [full listing](#full-listings), and other repositories are listed first or the last attempt failed |
-| `StartFailed` | The Job could not be created. The level's condition says why |
+| `StartFailed` | The Job could not be created. The message of the level's condition says why |
 | `CredentialsUnavailable` | The credentials Secret is missing or incomplete |
 | `S3Unreachable` | The probe could not reach the store, so a validator could not either |
 
-The alert `AreteValidationWaiting` fires when a run has waited for its turn for two and a half hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` is reported by `AreteValidationWithoutResult`, `CredentialsUnavailable` and `S3Unreachable` by `AreteRepositoryUnreachable`.
+The alert `AreteValidationWaiting` fires when a run has waited for its turn for two and a half hours (the first three reasons). The last result is still valid then and expires soon after. `StartFailed` is reported by `AreteValidationWithoutResult` once the last result has expired, `CredentialsUnavailable` and `S3Unreachable` by `AreteRepositoryUnreachable`.
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 
-**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), runs out of space on its volume (E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+**Runs without an answer.** A validator that never starts, is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), runs out of space on its volume (E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
 
@@ -407,7 +421,7 @@ kubectl annotate br my-repo arete.io/force-revalidate=$(date -u +%Y-%m-%dT%H:%M:
 
 This makes E2 due, and E3 if it is enabled, whatever their interval says. They run one after the other, E2 first, and go first in the queue for [validation Jobs](#validation-jobs). They still wait for a free slot, for another validation of the same repository, and for a store that can be reached; an E3 of a wal-g repository may also wait for a [full listing](#full-listings). For wal-g the [completeness check](#what-the-wal-g-checks-prove) is repeated as well, on the next probe or when its turn comes.
 
-When all Jobs have finished, the value is recorded in `status.lastForceRevalidatedAt`, so the same annotation starts nothing again. Use it after a change that arete cannot notice by itself, for example a repair of the repository.
+When all Jobs have finished, the value is recorded in `status.lastForceRevalidatedAt`, so the same annotation starts nothing again. A run that ended without a result counts as well and is [repeated](#what-a-validation-condition-says) soon. Use it after a change that arete cannot notice by itself, for example a repair of the repository.
 
 ### `arete.io/force-e4`
 
@@ -417,11 +431,11 @@ Annotate a `BackupRepository` to trigger a one-shot E4 (full retrieval) Job, byp
 kubectl annotate br my-repo arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 ```
 
-The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` becomes Unknown with reason `ValidationSetupFailed` and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set. A full retrieval downloads the whole backup, so leave the interval unset in defaults that apply to many repositories, and use this annotation for single runs.
+The spec must have `fullRetrievalStorageClass` and `fullRetrievalPVCSize` set (the annotation triggers the run but the controller still needs to know where and how big to provision the volume). If either is missing, `FullRetrievalCompleted` says so (`ValidationSetupFailed`: Unknown, or a note if there is an earlier result) and the annotation stays pending until the spec is fixed. `fullRetrievalInterval` does NOT need to be set. A full retrieval downloads the whole backup, so leave the interval unset in defaults that apply to many repositories, and use this annotation for single runs.
 
 Once the Job exists and `status.fullRetrievalStartedAt` is written, arete removes the annotation. Annotate again to trigger a fresh run. An annotation that stays, for example because a scheduled E4 was already running, is honored by the next result: its value is then in `status.lastForcedE4At` and starts nothing.
 
-Kubernetes deletes a finished Job after ten minutes. If arete did not read the result in that time, `FullRetrievalCompleted` becomes Unknown with reason `ValidationResultLost`. Without `fullRetrievalInterval` it stays so until you start another run.
+Kubernetes deletes a finished Job after ten minutes. If arete did not read the result in that time, the run counts as one that may have failed (`ValidationResultLost`). Without `fullRetrievalInterval`, `FullRetrievalCompleted` becomes Unknown and stays so until you start another run.
 
 ### Transient credentials tolerance
 

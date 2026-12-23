@@ -25,7 +25,9 @@ of the GitHub release.
 - Metric `arete_inventory_timestamp_seconds` and alert `AreteInventoryOutdated`.
 - Chart value `validationJobs.maxConcurrent` (`--max-concurrent-validations`):
   how many validation Jobs may run in the cluster at the same time, 4 by
-  default, from 1 to 64. The repository that has waited longest goes first. Jobs
+  default, from 1 to 64. The repository whose last validation Job ended longest
+  ago goes first, so one that cannot be validated does not hold up the others. A
+  Job whose validator has not started after ten minutes gives its slot back. Jobs
   that somebody else creates with a copied owner reference do not use up the limit.
 - Chart value `validationJobs.resources` (`--validation-job-resources`): requests
   and limits of the validator containers, by default 100m CPU and 256Mi memory
@@ -40,6 +42,7 @@ of the GitHub release.
   whatever its outcome.
 - `status.fullRetrievalStartedAt`: when the full retrieval was started whose
   result has not been read yet.
+- `status.lastUnreachableAt`: when a probe last could not read from the store.
 - `status.locationChangedAt`: when the spec last began to point at another
   repository.
 - Kubernetes Events when health or a validation level changes, and when the
@@ -65,8 +68,9 @@ of the GitHub release.
 - `status.observedNewestWALSegment` and metric
   `arete_newest_wal_segment_age_seconds`: the last archived WAL segment. Its age
   influences no condition, because an idle database archives nothing.
-- `arete_validation_runs_total` counts runs that were stopped before they gave
-  an answer as `result="incomplete"`. They were counted as `failure`.
+- `arete_validation_runs_total` counts runs that never started or were stopped
+  before they gave an answer as `result="incomplete"`. They were counted as
+  `failure`.
 - `status.observedBackupLocation` of a `BackupRepository`: the location in which
   arete last knew of a finished backup, also after that backup is gone. A
   `BackupRepositoryConditional` keeps a copy in a field of the same name.
@@ -115,12 +119,13 @@ of the GitHub release.
   listing that renews the inventory. If the listing fails, it waits up to an
   hour before the next attempt. If the Job cannot be created, the sample is kept
   for up to an hour instead of listing the repository on every probe.
-- A validator that was killed for its memory use, or stopped at the deadline of
-  its Job, gives no answer (`ValidatorOutOfMemory`, `ValidationDeadlineExceeded`).
-  Both were reported as `False`, as if the repository were damaged. A run without
-  an answer leaves the last result as it is, with a note in the message: a problem
-  that was found before stays `False`, and a good result stays `True` until it
-  expires. Without a result the condition is `Unknown`.
+- A validator that never started, was killed for its memory use, or was stopped at
+  the deadline of its Job, gives no answer (for example `ValidatorImagePullFailed`,
+  `ValidatorOutOfMemory` or `ValidationDeadlineExceeded`). All were reported as
+  `False`, as if the repository were damaged. A run without an answer leaves the
+  last result as it is, with a note in the message: a problem that was found before
+  stays `False`, and a good result stays `True` until it expires. Without a result
+  the condition is `Unknown`.
 - A full retrieval (E4) writes to a volume that Kubernetes creates for the run
   and deletes with the pod. The claim that earlier versions kept for each
   repository is removed. `fullRetrievalStorageClass` must provision volumes
@@ -133,9 +138,9 @@ of the GitHub release.
   reason `ValidationOverdue`. A scheduled full retrieval whose last run was not
   successful gets one more day, in which it is repeated once. A full retrieval
   without an interval does not expire.
-- A validation that cannot start turns its condition to `Unknown` with the cause:
-  the Job was refused, or its pod did not start within ten minutes. It was only
-  logged.
+- A validation that cannot start is a run without an answer too, and its condition
+  names the cause: the Job was refused, or its pod did not start within ten
+  minutes. A refused Job was only logged.
 - The alert `AreteValidationStopped` fires when the last good result of any level
   has expired, and is critical. It only watched E2 for a success within 24 hours,
   and was silent when there had been none since the last restart.
@@ -154,17 +159,23 @@ of the GitHub release.
   how to repeat the run.
 - `False` on `MetadataValid`, `SampledIntegrityValid` and
   `FullRetrievalCompleted` always means that the validator ran to its end and
-  failed. wal-g and restic use the same exit code for a damaged repository and
-  for an error on the way to it. arete records no answer where it can tell them
-  apart: `RepositoryLocked` when restic could not lock the repository (exit code
-  11), `S3Unreachable` when a probe during the run could not reach the store, or
-  the probe right after it could not read from it. Both were reported as `False`.
-- A validation that did not end with a good result is repeated after an hour (a
+  failed, and that arete could read from the store at every probe during the run.
+  wal-g and restic use the same exit code for a damaged repository and for an
+  error on the way to it. If restic could not lock the repository (exit code 11),
+  the run gives no answer (`RepositoryLocked`). If a probe since its start could
+  not read from the store (`S3Unreachable`), or the pod of the failed Job is gone
+  (`ValidationResultLost`), arete cannot say whether the repository is the reason:
+  a good result stays until it expires, and the run is repeated soon. A full
+  retrieval without an interval is not repeated, so its condition becomes
+  `Unknown`. All of these were reported as `False`.
+- A validation that did not end with a good result is repeated after ten minutes (a
   full retrieval with an interval: after a day) instead of after a whole
-  interval. The pause doubles while there is no good result, up to the interval.
-  A full retrieval without `fullRetrievalInterval` is never repeated.
-- A full retrieval that fails while its volume is full gives no answer
-  (`ValidatorVolumeFull`). It was reported as `False`.
+  interval, also when it was started by hand. The pause doubles while there is no
+  good result, up to the interval. A full retrieval without
+  `fullRetrievalInterval` is never repeated.
+- A full retrieval that fails while its volume is full (less than 64 MiB and less
+  than a tenth of it free) gives no answer (`ValidatorVolumeFull`). It was reported
+  as `False`.
 - No validation Job is started while the probe cannot reach the store. The run
   waits with the reason `S3Unreachable`.
 - When the spec points at another repository, the results of the old one are
@@ -252,11 +263,14 @@ of the GitHub release.
   the controller did not run during the ten minutes in which Kubernetes keeps the
   finished Job, the condition was removed and `Healthy` was `True`, even if the
   backup had been rejected. The condition is now `Unknown` with the reason
-  `ValidationResultLost`. The annotation is removed only after the started run was
-  recorded in the status.
+  `ValidationResultLost`, unless `fullRetrievalInterval` has the run repeated. The
+  annotation is removed only after the started run was recorded in the status.
 - The documentation of `fullRetrievalPVCSize` claimed that the size of the
   largest object is enough, and named limits that do not exist. wal-g restores
   the whole database to the volume.
+- A result dated in the future, because a clock in the cluster was ahead, counts
+  from the time it is read. The next validation was only due an interval after that
+  date.
 - A missing credentials Secret now also reaches `arete_condition_state`. The
   metric kept its last value.
 - The alert `AreteE4ThroughputRegressed` could not fire with the default settings
