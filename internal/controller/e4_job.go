@@ -44,7 +44,7 @@ const labelTriggerSource = "arete.arete.io/trigger-source"
 
 // e4ActiveDeadline caps a single E4 Job at 1 hour. A full restic check
 // --read-data over a multi-GB repo or wal-g backup-fetch of a hot DB
-// can take much longer than E2/E3's 10-minute window.
+// can take much longer than E2 and E3 (jobActiveDeadline).
 const e4ActiveDeadline = 1 * time.Hour
 
 // listE4Jobs returns the E4 Jobs that validate the repository br points at now.

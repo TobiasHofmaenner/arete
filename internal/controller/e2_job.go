@@ -250,8 +250,8 @@ func (r *BackupRepositoryReconciler) validatorImageFor(format aretev1alpha1.Back
 }
 
 // e2ArgsFor returns the args passed to the validator image's ENTRYPOINT
-// for E2 validation. Both wal-g and restic images have the format binary
-// as their ENTRYPOINT, so we only need to supply the subcommand + flags.
+// for E2 validation. The ENTRYPOINT of the wal-g image is wal-g, so it only
+// needs the subcommand.
 //
 // claimedLatestBackup population is per-format:
 //   - wal-g: owned by E1 sentinel parsing (sentinels are plaintext).
@@ -295,8 +295,8 @@ func e2ArgsFor(format aretev1alpha1.BackupFormat) []string {
 func e2CommandFor(format aretev1alpha1.BackupFormat, cleanLocks bool) []string {
 	switch format {
 	case aretev1alpha1.BackupFormatRestic:
-		// restic image ENTRYPOINT is `restic`; override with a shell to
-		// chain check + snapshots --json. RESTIC_CACHE_DIR=/tmp because
+		// A shell in place of the image's ENTRYPOINT, to chain check +
+		// snapshots --json. RESTIC_CACHE_DIR=/tmp because
 		// the image's nonroot user has no writable home.
 		//
 		// --retry-lock 15m: lock contention should never be a failure

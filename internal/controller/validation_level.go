@@ -60,8 +60,8 @@ type validationLevel struct {
 }
 
 // retryPause is the shortest pause before E2 and E3 are repeated. A passing
-// fault that only the validator met is then corrected before an alert that
-// waits half an hour fires.
+// fault that only the validator met is then corrected before the alert for a
+// rejection fires, which waits an hour.
 const retryPause = 10 * time.Minute
 
 func e2Level(br *aretev1alpha1.BackupRepository) validationLevel {
@@ -170,8 +170,8 @@ func (l validationLevel) due(now time.Time) bool {
 }
 
 // acceptedWait is how long a due validation may wait for its turn before that
-// counts as a problem. The alert AreteValidationWaiting fires after the same
-// time, so whoever operates arete hears of the queue before results expire.
+// counts as a problem. The alert AreteValidationWaiting fires half an hour after
+// that, just before the result expires.
 const acceptedWait = 2 * time.Hour
 
 // validUntil returns when the last good result expires. ok is false when

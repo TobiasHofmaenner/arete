@@ -37,8 +37,8 @@ const (
 var (
 	// ValidationRunsTotal counts completed E2/E3/E4 Jobs by outcome.
 	// Labels: br, format, level (e2|e3|e4), result: success, failure (the
-	// validator rejected the repository) or incomplete (it was stopped before
-	// it gave an answer).
+	// validator rejected the repository) or incomplete (it never started, or was
+	// stopped before it gave an answer).
 	ValidationRunsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "arete_validation_runs_total",

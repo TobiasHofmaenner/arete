@@ -707,7 +707,7 @@ var allConditionTypes = []string{
 const (
 	runSucceeded  = "success"
 	runRejected   = "failure"
-	runIncomplete = "incomplete" // stopped before it gave an answer
+	runIncomplete = "incomplete" // never started, or stopped before it gave an answer
 )
 
 // recordValidationRun bumps the run counter + duration histogram for the run
@@ -842,9 +842,8 @@ func (r *BackupRepositoryReconciler) processE2(
 }
 
 // processE3 mirrors processE2 for sampled retrieval. Skipped entirely
-// when the level is not enabled (sampledRetrievalInterval nil) — the
-// SampledIntegrityValid condition stays absent or stale-True from the
-// previous run.
+// when the level is not enabled (sampledRetrievalInterval nil), and
+// SampledIntegrityValid is then removed.
 func (r *BackupRepositoryReconciler) processE3(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 	forceTS time.Time, force, allowSpawn bool,

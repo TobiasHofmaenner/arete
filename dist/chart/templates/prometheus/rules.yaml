@@ -101,11 +101,9 @@ spec:
           for over 2h: arete can neither confirm nor refute that its backups are
           safe. Inspect: kubectl describe br {{`{{ $labels.br }}`}}
 
-    # A single validation level without a current answer: its Job could not
-    # be created, its pod did not start, the validator was killed or ran into
-    # its deadline, found the repository locked or the store unreadable, the
-    # result was lost or expired, or the location changed and was not
-    # validated yet. The reason of the condition says which. Two hours
+    # A single validation level without a current answer: there never was a
+    # result, the last good one expired or is in doubt, or the location changed.
+    # The reason of the condition says why no run gave a new one. Two hours
     # leave room for the first runs of a new repository, which wait for each
     # other and for those of other repositories.
     - alert: AreteValidationWithoutResult
@@ -291,8 +289,8 @@ spec:
     # AreteValidationStopped (acceptedWait in the code; keep them in step).
     #
     # The three reasons left out have their own alerts: StartFailed makes the
-    # condition Unknown or keeps it False (AreteValidationWithoutResult and
-    # the alerts per level), CredentialsUnavailable and S3Unreachable make the
+    # condition Unknown once the last result has expired
+    # (AreteValidationWithoutResult), CredentialsUnavailable and S3Unreachable make the
     # repository unreachable (AreteRepositoryUnreachable).
     #
     # The metric is the time the run became due, not a duration, so the alert
