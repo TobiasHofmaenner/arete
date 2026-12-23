@@ -96,9 +96,11 @@ of the GitHub release.
   listing that renews the inventory. If the listing fails, it waits up to an
   hour before the next attempt.
 - A validator that was killed for its memory use, or stopped at the deadline of
-  its Job, reports `Unknown` with the reason `ValidatorOutOfMemory` or
-  `ValidationDeadlineExceeded`. Both were reported as `False`, as if the
-  repository were damaged. A problem that was found before stays `False`.
+  its Job, gives no answer (`ValidatorOutOfMemory`, `ValidationDeadlineExceeded`).
+  Both were reported as `False`, as if the repository were damaged. A run without
+  an answer leaves the last result as it is, with a note in the message: a problem
+  that was found before stays `False`, and a good result stays `True` until it
+  expires. Without a result the condition is `Unknown`.
 - A full retrieval (E4) writes to a volume that Kubernetes creates for the run
   and deletes with the pod. The claim that earlier versions kept for each
   repository is removed. `fullRetrievalStorageClass` must provision volumes
@@ -119,7 +121,7 @@ of the GitHub release.
 - `False` on `MetadataValid`, `SampledIntegrityValid` and
   `FullRetrievalCompleted` always means that the validator ran to its end and
   failed. wal-g and restic use the same exit code for a damaged repository and
-  for an error on the way to it. arete reports `Unknown` where it can tell them
+  for an error on the way to it. arete records no answer where it can tell them
   apart: `RepositoryLocked` when restic could not lock the repository (exit code
   11), `S3Unreachable` when a probe during or right after the run could not reach
   the store. Both were reported as `False`.

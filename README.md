@@ -74,7 +74,7 @@ For each validation level there are two times: when the last run finished, whate
 
 `MetadataValid`, `SampledIntegrityValid` and `FullRetrievalCompleted` have three values, and each means one thing:
 
-- **True**: a validator proved the repository good, and that proof has not expired.
+- **True**: a validator proved the repository good, and that proof has not expired. A later run that gave no answer (stopped, locked out, store not reachable) is noted in the message. The proof expires at the same time as without that run.
 - **False**: a validator ran to its end and failed, and arete's own probe could reach the store. This stays until a later run accepts the repository. A later run that gives no answer is noted in the message; it does not replace the verdict.
 - **Unknown**: arete has no current answer. `Healthy` is Unknown as well unless something else is False. The reason says why, and the message says when the repository was last proven good.
 
@@ -114,7 +114,7 @@ Events are emitted on changes, not on every reconcile. `BackupRepository` is clu
 |---|---|
 | `Healthy`, `Unhealthy`, `HealthUnknown` | `Healthy` changed to True, False or Unknown |
 | `ValidationFailed` | A validator rejected the repository (once per run), or the newest base backup was found to be incomplete (once) |
-| `ValidationWithoutResult` | A level lost its answer: could not run, was stopped, or expired |
+| `ValidationWithoutResult` | A run could not start or gave no answer, or the last good result of a level expired |
 | `LocationChanged` | The spec points at another repository |
 
 ### What the wal-g checks prove
@@ -354,7 +354,7 @@ The alert `AreteValidationWaiting` fires when a run has waited for its turn for 
 
 **Resources.** `validationJobs.resources` applies to every validator container. The default requests 100m CPU and 256Mi memory and limits memory to 2Gi. There is no CPU limit, because it would only prolong a validation. restic holds the index of the whole repository in memory, about 0.4 KiB per blob, so 2Gi covers more than four million blobs.
 
-**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), or cannot lock the repository has not judged it, so the condition becomes `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
+**Runs without an answer.** A validator that is killed for its memory use, stopped at the deadline of its Job (30 minutes, one hour for E4), or cannot lock the repository has not judged it. The last good result stays until it expires; without one the condition is `Unknown`, see [What a validation condition says](#what-a-validation-condition-says). A pod that is evicted or drained is replaced within the deadline and does not count as a failure.
 
 **Full retrieval volume.** Each E4 run gets a new volume of `fullRetrievalStorageClass`, and Kubernetes deletes it with the Job's pod: ten minutes after the run at the latest, at once when the deadline is reached, and when the `BackupRepository` is deleted. Use a class that provisions dynamically and has the reclaim policy `Delete`. With `Retain`, every run leaves a released volume behind.
 

@@ -517,8 +517,13 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 	setCond(pending, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
 	setCond(pending, aretev1alpha1.ConditionBackupComplete, condUnknown(aretev1alpha1.ReasonWALNotYetArchived, "x"))
 
+	// The run that should have renewed the result was stopped.
+	interrupted := unknown(e2Only("interrupted", t0), aretev1alpha1.ReasonValidationOverdue)
+	interrupted.Status.VerifiedLastValidationAt = mtime(t1)
+
 	for name, br := range map[string]*aretev1alpha1.BackupRepository{
 		"expired":     unknown(e2Only("expired", t0), aretev1alpha1.ReasonValidationOverdue),
+		"interrupted": interrupted,
 		"not started": unknown(e2Only("blocked", t0), aretev1alpha1.ReasonValidationJobRefused),
 		"moved":       unknown(moved, aretev1alpha1.ReasonLocationChanged),
 		"pending":     pending,

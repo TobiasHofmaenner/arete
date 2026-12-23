@@ -161,6 +161,60 @@ func TestSettleLevel_NoAnswerReplacesAGoodResultAtOnce(t *testing.T) {
 		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationPending)
 }
 
+func TestSettleLevel_AStoppedRunTakesNothingFromAValidProof(t *testing.T) {
+	const allowance = 8*time.Hour + 40*time.Minute // see TestSettleLevel_ResultsExpire
+	stopped := func(reason string) levelOutcome {
+		return levelOutcome{completedResult: condUnknown(reason, "stopped"), completedAt: new(t0.Add(6 * time.Hour))}
+	}
+	settle := func(br *aretev1alpha1.BackupRepository, out levelOutcome, now time.Time) *metav1.Condition {
+		recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out)
+		c := settleLevel(br, e2Level(br), out, now)
+		setCond(br, aretev1alpha1.ConditionMetadataValid, c)
+		return c
+	}
+	br := provenAt(t0)
+
+	for _, reason := range []string{aretev1alpha1.ReasonValidationInterrupted, aretev1alpha1.ReasonRepositoryLocked} {
+		got := settle(br, stopped(reason), t0.Add(7*time.Hour))
+		wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		if attemptReason(got) != reason || strings.Count(got.Message, noAnswerNote) != 1 {
+			t.Fatalf("message = %q, want it to name the last attempt only", got.Message)
+		}
+	}
+	// It is not extended either, and the message then says what happened.
+	got := settle(br, levelOutcome{}, t0.Add(allowance+time.Second))
+	wantCond(t, got, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
+	if !strings.Contains(got.Message, aretev1alpha1.ReasonRepositoryLocked) {
+		t.Errorf("message = %q", got.Message)
+	}
+	if again := settle(br, levelOutcome{}, t0.Add(allowance+time.Minute)); again.Message != got.Message {
+		t.Errorf("the message changes on every probe:\n%s\n%s", got.Message, again.Message)
+	}
+	// A run without an answer proves nothing once the proof has expired.
+	wantCond(t, settle(br, stopped(aretev1alpha1.ReasonValidationInterrupted), t0.Add(allowance+time.Hour)),
+		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationInterrupted)
+
+	t.Run("the interval is raised", func(t *testing.T) {
+		br := provenAt(t0)
+		settle(br, stopped(aretev1alpha1.ReasonRepositoryLocked), t0.Add(7*time.Hour))
+		settle(br, levelOutcome{}, t0.Add(10*time.Hour))
+		br.Spec.MetadataValidationInterval.Duration = 24 * time.Hour
+		got := settle(br, levelOutcome{}, t0.Add(10*time.Hour))
+		wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		if attemptReason(got) != aretev1alpha1.ReasonRepositoryLocked {
+			t.Errorf("message = %q", got.Message)
+		}
+	})
+
+	t.Run("a rejection replaces it at once", func(t *testing.T) {
+		br := provenAt(t0)
+		settle(br, stopped(aretev1alpha1.ReasonValidationInterrupted), t0.Add(7*time.Hour))
+		bad := condFalse(aretev1alpha1.ReasonMetadataValidationFailed, "bad pack")
+		got := settle(br, levelOutcome{completedResult: bad, completedAt: new(t0.Add(8 * time.Hour))}, t0.Add(8*time.Hour))
+		wantCond(t, got, metav1.ConditionFalse, aretev1alpha1.ReasonMetadataValidationFailed)
+	})
+}
+
 func TestSettleLevel_StartedAfterADelay(t *testing.T) {
 	br := provenAt(t0)
 	setCond(br, aretev1alpha1.ConditionMetadataValid,

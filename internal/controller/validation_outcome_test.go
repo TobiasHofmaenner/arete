@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
@@ -94,6 +96,53 @@ func TestReconcile_RejectedRepositoryIsValidatedAgainSoon(t *testing.T) {
 	l.reconcile()
 	l.finish(labelLevelE2, 0, "[]")
 	wantCond(t, find(l.reconcile(), aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+}
+
+// interrupt ends a level's Job the way a drained node or a lost pod does.
+func (l *lifecycle) interrupt(level string) {
+	l.t.Helper()
+	j := l.job(level)
+	j.Status.Conditions = []batchv1.JobCondition{{
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded,
+		LastTransitionTime: metav1.Now(),
+	}}
+	if err := l.r.Status().Update(context.Background(), j); err != nil {
+		l.t.Fatal(err)
+	}
+}
+
+func TestReconcile_InterruptedRunKeepsTheProofAndIsRepeated(t *testing.T) {
+	l := startLifecycle(t, e2Only("interrupted", time.Now().Add(-6*time.Hour-time.Minute)))
+	l.reconcile()
+	l.interrupt(labelLevelE2)
+	br := l.reconcile()
+	c := find(br, aretev1alpha1.ConditionMetadataValid)
+	wantCond(t, c, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	if attemptReason(c) != aretev1alpha1.ReasonValidationInterrupted {
+		t.Errorf("message = %q, want it to mention the interrupted run", c.Message)
+	}
+	wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	l.wantEvents(eventValidationNoResult)
+	l.reconcile()
+	l.wantEvents() // reported once
+
+	l.pass(61 * time.Minute)
+	l.reconcile()
+	l.finish(labelLevelE2, 0, "[]")
+	br = l.reconcile()
+	if c := find(br, aretev1alpha1.ConditionMetadataValid); c.Status != metav1.ConditionTrue || attemptReason(c) != "" {
+		t.Errorf("after a good run: %+v", c)
+	}
+	l.wantEvents()
+
+	// Interrupted every time: the proof runs out.
+	l.pass(7 * time.Hour)
+	l.reconcile()
+	l.interrupt(labelLevelE2)
+	l.reconcile()
+	l.pass(2 * time.Hour)
+	br = l.reconcile()
+	wantCond(t, find(br, aretev1alpha1.ConditionHealthy), metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
 }
 
 func TestReconcile_LockedRepositoryIsNotRejected(t *testing.T) {
