@@ -467,6 +467,53 @@ func TestWalgCheck_WhereATimelineBegins(t *testing.T) {
 			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 00000003000000000000001E",
 		},
 
+		{
+			// A segment or two of the former primary say nothing, and a database
+			// nobody writes to archives nothing.
+			name: "failover of an idle database, the former primary completed its last segments",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t1)
+				w.wal(1, 16, 17, t1.Add(walgSettleTime-time.Minute))
+			},
+			status: condIsTrue, reason: aretev1alpha1.ReasonProbeSucceeded, fragment: "to 000000010000000000000011",
+		},
+
+		// The former primary is alive and archives on, and nothing of the new
+		// timeline arrives. A restore follows the new timeline all the same.
+		{
+			name: "nothing of the new timeline is archived",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t1)
+				w.wal(1, 16, 30, t1.Add(walgSettleTime))
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown,
+			fragment: "timeline 00000002 has a history file but no WAL",
+		},
+		{
+			name: "nothing of the new timeline is archived, promoted between two segments",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.history(2, t1)
+				w.wal(1, 16, 30, t1.Add(walgSettleTime))
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown,
+			fragment: "timeline 00000002 has a history file but no WAL",
+		},
+		{
+			name: "nothing of the third timeline is archived",
+			archive: func(w walgRepo) {
+				w.wal(1, 5, 15, t0)
+				w.promote(2, 16, t0)
+				w.wal(2, 16, 22, t0)
+				w.promote(3, 23, t1)
+				w.wal(2, 23, 30, t1.Add(walgSettleTime))
+			},
+			status: condIsUnknown, reason: aretev1alpha1.ReasonTimelineStartUnknown,
+			fragment: "timeline 00000003 has a history file but no WAL",
+		},
+
 		// Segments missing at the beginning of a timeline.
 		{
 			// Timeline 2 begins in segment 16, which was lost.

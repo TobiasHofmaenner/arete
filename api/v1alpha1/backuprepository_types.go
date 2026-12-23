@@ -526,7 +526,8 @@ const (
 
 	// ReasonTimelineStartUnknown: no WAL is missing as far as the names tell,
 	// but they do not show in which segment a timeline begins. Segments missing
-	// there would go unnoticed.
+	// there would go unnoticed. Also when nothing of the newest timeline is
+	// archived while an older one is still being archived.
 	ReasonTimelineStartUnknown = "TimelineStartUnknown"
 
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)

@@ -459,6 +459,12 @@ type walgContinuity struct {
 // invents a gap, but overlooks one that a former primary covered by archiving
 // on after a failover. Where that is possible, the result is unproven (see
 // unprovenStart).
+//
+// A former primary that archives on although nothing of the newest timeline
+// arrives leaves the result unproven as well: a restore does not read what it
+// archives. This counts only if one of its segments arrived much later than the
+// history file. After an ordinary failover the former primary may complete a
+// segment or two, and a database nobody writes to may archive nothing for days.
 func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walgContinuity, error) {
 	first := span.start / size
 	finish := max(first, (max(span.finish, 1)-1)/size)
@@ -470,9 +476,10 @@ func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walg
 	for !a.histories[target+1].IsZero() {
 		target++
 	}
+	const nowhere = 1 << 63 // no segment on it yet
 	begin := uint64(0)
 	if target > span.timeline {
-		begin = 1 << 63 // no segment on it yet
+		begin = nowhere
 	}
 	type numbered struct {
 		archivedSegment
@@ -548,7 +555,14 @@ func (a walgArchive) continuity(span walgSpan, size uint64, now time.Time) (walg
 	}
 	if timeline := a.unprovenStart(span.timeline, target, size); timeline != 0 {
 		out.unproven = fmt.Sprintf("the names in the archive do not show where timeline %08X begins, because an older "+
-			"timeline was archived beyond that point; WAL missing at its beginning would go unnoticed", timeline)
+			"timeline was archived beyond that point; WAL missing at its beginning would go unnoticed. "+
+			"The next base backup settles this", timeline)
+	}
+	if begin == nowhere && slices.ContainsFunc(a.segments, func(seg archivedSegment) bool {
+		return seg.timeline < target && seg.at.Sub(a.histories[target]) >= walgSettleTime
+	}) {
+		out.unproven = fmt.Sprintf("timeline %08X has a history file but no WAL, and an older timeline was still archived "+
+			"an hour later; a restore to the latest state follows timeline %08X and does not read that WAL", target, target)
 	}
 	return out, nil
 }

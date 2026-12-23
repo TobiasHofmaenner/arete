@@ -325,7 +325,7 @@ func (s walgStore) checkBackup(ctx context.Context, backup walgBackup, now time.
 			fmt.Sprintf("base backup %s waits for its WAL: %s", backup.name, firstFew(wal.pending, ". ")))
 	case wal.unproven != "":
 		out.condition = condUnknown(aretev1alpha1.ReasonTimelineStartUnknown,
-			fmt.Sprintf("base backup %s: %s. The next base backup settles this", backup.name, wal.unproven))
+			fmt.Sprintf("base backup %s: %s", backup.name, wal.unproven))
 	default:
 		message := fmt.Sprintf("base backup %s has all its files (%d tar parts), WAL is archived from %s to %s (%d segments)",
 			backup.name, files, wal.first, wal.last, wal.count)
