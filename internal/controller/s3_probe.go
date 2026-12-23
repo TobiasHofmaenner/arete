@@ -48,7 +48,8 @@ import (
 //     and downloads go through,
 //   - each caller bounds the whole of what it reads (smallReadTimeout,
 //     inventoryTimeout, walgCheckTimeout),
-//   - storeTimeout bounds all reads of one reconcile together.
+//   - storeTimeout bounds the probe, the listing and the check of one reconcile
+//     together.
 //
 // A read that runs into a limit is an error like any other, never an answer.
 

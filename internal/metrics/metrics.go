@@ -163,7 +163,8 @@ var (
 	// while the validation waits. A timestamp, unlike a duration, keeps
 	// growing older when the controller itself stops.
 	// Labels: br, format, level (e2|e3|e4), reason (LimitReached|
-	// RepositoryBusy|ListingPending|StartFailed|CredentialsUnavailable).
+	// RepositoryBusy|ListingPending|StartFailed|CredentialsUnavailable|
+	// S3Unreachable).
 	ValidationWaitingSince = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "arete_validation_waiting_since_timestamp_seconds",

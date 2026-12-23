@@ -214,7 +214,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		before = br.DeepCopy()
 	}
 
-	creds, err := r.resolveCredentials(ctx, &br)
+	creds, err := resolveCredentials(ctx, r.Client, &br)
 	if err != nil {
 		// It cannot validate now, so it must not hold up the queue.
 		r.queue.leave(req.Name)
@@ -1047,15 +1047,15 @@ func lastLine(s string) string {
 // spec.s3.credentialsSecret. Returns a clear error if the Secret is missing
 // or required keys are absent — the strict contract demands a loud failure,
 // not a silent fallback.
-func (r *BackupRepositoryReconciler) resolveCredentials(
-	ctx context.Context, br *aretev1alpha1.BackupRepository,
+func resolveCredentials(
+	ctx context.Context, c client.Reader, br *aretev1alpha1.BackupRepository,
 ) (S3Credentials, error) {
 	var secret corev1.Secret
 	key := types.NamespacedName{
 		Namespace: br.Spec.S3.CredentialsSecret.Namespace,
 		Name:      br.Spec.S3.CredentialsSecret.Name,
 	}
-	if err := r.Get(ctx, key, &secret); err != nil {
+	if err := c.Get(ctx, key, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return S3Credentials{}, fmt.Errorf("%w: %s", ErrCredentialsSecretNotFound, key)
 		}

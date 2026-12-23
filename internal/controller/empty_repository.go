@@ -179,7 +179,7 @@ func (r *BackupRepositoryConditionalReconciler) askStore(
 	ctx, cancel := context.WithTimeout(ctx, storeLookTimeout)
 	defer cancel()
 
-	creds, err := (&BackupRepositoryReconciler{Client: r.Client}).resolveCredentials(ctx, br)
+	creds, err := resolveCredentials(ctx, r.Client, br)
 	if err != nil {
 		return "", unproven("the store could not be asked: %v", err)
 	}
@@ -218,18 +218,15 @@ func (r *BackupRepositoryConditionalReconciler) askStore(
 // prefix, nil if there is none. In a bucket without versioning, every object
 // is its own only version.
 func firstVersion(ctx context.Context, store *minio.Client, bucket, prefix string) (*minio.ObjectInfo, error) {
-	for v := range store.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{
+	for v, err := range listObjects(ctx, store, bucket, minio.ListObjectsOptions{
 		Prefix:       prefix,
 		Recursive:    true,
 		WithVersions: true,
 		MaxKeys:      1,
 	}) {
-		if v.Err != nil {
-			return nil, v.Err
-		}
-		return &v, nil
+		return &v, err
 	}
-	return nil, ctx.Err()
+	return nil, nil
 }
 
 // versionsNotOffered reports whether err is the store's answer that it does
