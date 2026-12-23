@@ -245,3 +245,26 @@ func TestReconcile_ResultsOfAnOlderVersionInBetweenCount(t *testing.T) {
 		t.Errorf("last success = %v, last run = %v", st.VerifiedLastSuccessfulValidationAt, st.VerifiedLastValidationAt)
 	}
 }
+
+func TestReconcile_LevelEnabledAgainStartsLikeANewOne(t *testing.T) {
+	br := provenAt(time.Now().Add(-time.Hour))
+	br.Name = "enabled-again"
+	l := startLifecycle(t, br)
+	l.update(func(br *aretev1alpha1.BackupRepository) { br.Spec.SampledRetrievalInterval = nil })
+	l.reconcile()
+	if st := l.reconcile().Status; st.VerifiedLastSampledRetrievalAt != nil || st.VerifiedLastSuccessfulSampledRetrievalAt != nil {
+		t.Errorf("times of a disabled level are left: %v, %v",
+			st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt)
+	}
+
+	l.pass(30 * 24 * time.Hour)
+	l.update(func(br *aretev1alpha1.BackupRepository) {
+		br.Spec.SampledRetrievalInterval = &metav1.Duration{Duration: 6 * time.Hour}
+	})
+	l.reconcile()
+	for _, labels := range seriesFor(t, aretemetrics.ValidationValidUntil, l.name) {
+		if labels["level"] == labelLevelE3 {
+			t.Error("the alert on expired results fires before the first run could finish")
+		}
+	}
+}

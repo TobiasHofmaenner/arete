@@ -1149,17 +1149,18 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	sampledIntegrityValid := settleLevel(br, e3Level(br), e3, now.Time)
 	fullRetrievalCompleted := settleLevel(br, e4Level(br), e4.levelOutcome, now.Time)
 
-	// Without a condition the recorded time of a run is not authoritative (the
-	// condition is missing or was reset). Clear it, so the level counts as due
-	// and runs again instead of trusting stale freshness.
+	// Without a condition the recorded times of a level are not authoritative
+	// (the level is disabled, or the condition is missing or was reset). Clear
+	// them, so the level counts as due and starts like a new one. A success from
+	// before would count as expired once the level is enabled again.
 	if metadataValid == nil {
-		st.VerifiedLastValidationAt = nil
+		st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt = nil, nil
 	}
 	if sampledIntegrityValid == nil {
-		st.VerifiedLastSampledRetrievalAt = nil
+		st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = nil, nil
 	}
 	if fullRetrievalCompleted == nil {
-		st.LastFullRetrieval = nil
+		st.LastFullRetrieval, st.VerifiedLastSuccessfulFullRetrievalAt = nil, nil
 	}
 
 	r.applyConditions(br, conditionInputs{
