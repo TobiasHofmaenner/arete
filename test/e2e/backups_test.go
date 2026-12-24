@@ -81,9 +81,12 @@ var _ = Describe("Backups", Ordered, func() {
 		By("starting the S3 server")
 		// Validation Jobs run in this namespace, so it also shows that they
 		// meet the strictest Pod Security Standard.
-		apply(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-			Name: backupNamespace, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "restricted"},
-		}})
+		apply(&corev1.Namespace{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: backupNamespace, Labels: map[string]string{"pod-security.kubernetes.io/enforce": "restricted"},
+			},
+		})
 		run("kubectl", "create", "secret", "tls", "store-tls", "--namespace", backupNamespace,
 			"--cert", filepath.Join(dir, "tls.crt"), "--key", filepath.Join(dir, "tls.key"))
 		apply(credentials(), storePod(), storeService())
