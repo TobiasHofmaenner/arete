@@ -1,54 +1,51 @@
 # arete-validator-walg
 #
-# Bundles wal-g (Postgres flavor) for use as a Job-spawned validator by the
-# arete operator. Per ADR-023's "always-latest pinned per arete release"
-# strategy, the WALG_VERSION is bumped here on each arete release; customers
-# never specify a version. wal-g maintains backward compat across versions,
-# and using the latest pinned binary doubles as a forward-compat canary.
+# Bundles wal-g (Postgres flavor) for the validation Jobs the arete operator
+# starts. The version is pinned per arete release and cannot be overridden by
+# users. wal-g reads repositories written by older versions, so a new binary in
+# this image is also an early test that existing repositories stay readable.
 #
-# Build args:
-#   WALG_VERSION — wal-g release tag without the leading 'v' (e.g. 3.0.5)
-#
-# Runtime contract: the arete controller spawns this image as a Job with
-# `command: ["wal-g", ...]` and credentials/config injected as env vars
-# (AWS_*, WALG_S3_PREFIX, optional WALG_LIBSODIUM_KEY for encrypted repos).
+# Runtime contract: the arete controller starts this image as a Job with
+# `command: ["wal-g", ...]` and credentials and configuration as environment
+# variables (AWS_*, WALG_S3_PREFIX, optional WALG_LIBSODIUM_KEY for encrypted
+# repositories).
 
-ARG WALG_VERSION=3.0.5
+# wal-g release inside the plugin image below, without the leading "v". The
+# build fails if the binary reports another version, so the label cannot lie.
+ARG WALG_VERSION=3.0.8
 
-# Use the exact wal-g binary that cnpg-plugin-wal-g ships — same source
-# commit (94bf839) as the v3.0.5 GitHub release tarball, but built fresh
-# in their pipeline with current libsodium / Go toolchain. Binaries from
-# the GH release tarball (Jan 2025) and the cnpg-plugin build (Oct 2025)
-# diverged enough that decryption differs in subtle ways even though
-# both report the same version. Pinning to the producer's image
-# eliminates that drift.
-#
-# Note: this slightly rebrands the "always latest pinned" strategy from
-# ADR-023 — we track the cnpg-plugin-wal-g release rather than wal-g
-# upstream releases. Practically, since cnpg-plugin-wal-g IS what writes
-# the data we validate, matching it is the right choice. The forward-
-# compat canary still fires when the plugin bumps wal-g and the new
-# binary can't read repos written by older plugin versions.
-FROM ghcr.io/wal-g/cnpg-plugin-wal-g:0.2.2 AS walg-source
+# The exact wal-g binary that cnpg-plugin-wal-g ships, not the tarball of the
+# wal-g GitHub release: both report the same version, but they are built with
+# different Go and libsodium versions, and the plugin's binary is the one that
+# writes the repositories arete validates. The version therefore follows the
+# plugin's releases and not the newest wal-g release.
+FROM ghcr.io/wal-g/cnpg-plugin-wal-g:0.3.2@sha256:b87278448fa2b3599605c97282eed4bc807e140055503f603cf8188cbfb05898 AS walg-source
 
-FROM ubuntu:22.04
+# Same base as the plugin's own image, so the binary runs where its producer
+# tests it. The validation scripts also need the shell and the GNU tools in it.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 ARG WALG_VERSION
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libsodium23 && \
+# wal-g is linked statically except for glibc, so it needs no library packages.
+#
+# wal-g calls user.Lookup() at startup and crashes if the running UID has no
+# /etc/passwd entry. arete runs validator pods with runAsUser=65532, so create
+# a matching account (same name, group and ID as the distroless nonroot user).
+#
+# The upgrade brings in security fixes that are newer than the pinned base.
+RUN export DEBIAN_FRONTEND=noninteractive && \
+    apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
-    # wal-g calls user.Lookup() at startup and crashes if the running UID
-    # has no /etc/passwd entry. arete spawns validator pods with
-    # runAsUser=65532 (PSS-restricted compliance), so we provision a
-    # matching nonroot account here. Group/home-dir match common K8s
-    # convention (distroless nonroot user).
     groupadd --gid 65532 nonroot && \
     useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin nonroot
 COPY --from=walg-source /usr/local/bin/wal-g /usr/local/bin/wal-g
+USER 65532:65532
 
-# Embed version metadata so `docker inspect` (and the controller, if it ever
-# wants to verify) can confirm what's inside without running the binary.
+# The binary starts as the nonroot user and is the version the label promises.
+RUN wal-g --version && wal-g --version | grep -qwF "v${WALG_VERSION}"
+
+# Version metadata, readable with `docker inspect` without running the binary.
 LABEL org.opencontainers.image.source="https://github.com/TobiasHofmaenner/arete"
 LABEL org.opencontainers.image.title="arete-validator-walg"
 LABEL org.opencontainers.image.description="wal-g binary bundled for use by the arete operator's E2-E4 validators"

@@ -63,36 +63,31 @@ vet: ## Run go vet against code.
 
 .PHONY: test
 test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= arete-test-e2e
+# Node image of the test cluster, for example kindest/node:v1.35.8. Empty means
+# the default of the kind release, which is the newest Kubernetes it supports.
+KIND_NODE_IMAGE ?=
 
 .PHONY: setup-test-e2e
-setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
-	@command -v $(KIND) >/dev/null 2>&1 || { \
-		echo "Kind is not installed. Please install Kind manually."; \
-		exit 1; \
-	}
-	@case "$$($(KIND) get clusters)" in \
+setup-test-e2e: kind ## Set up a Kind cluster for e2e tests if it does not exist
+	@case "$$("$(KIND)" get clusters)" in \
 		*"$(KIND_CLUSTER)"*) \
 			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
 		*) \
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
+			"$(KIND)" create cluster --name "$(KIND_CLUSTER)" $(if $(KIND_NODE_IMAGE),--image "$(KIND_NODE_IMAGE)") ;; \
 	esac
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
+	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CLUSTER)" go test -tags=e2e ./test/e2e/ -v -ginkgo.v
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e
-cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
-	@$(KIND) delete cluster --name $(KIND_CLUSTER)
+cleanup-test-e2e: kind ## Tear down the Kind cluster used for e2e tests
+	@"$(KIND)" delete cluster --name "$(KIND_CLUSTER)"
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -106,15 +101,36 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+.PHONY: lint-workflows
+lint-workflows: actionlint ## Check the GitHub Actions workflows (also runs shellcheck on their scripts if it is installed)
+	"$(ACTIONLINT)"
+
+# kubeconform validates against schemas from two repositories, each pinned to a
+# commit: the Kubernetes API, and custom resources of other projects (the
+# chart can render cert-manager and Prometheus operator objects). arete's own
+# CRDs are skipped here because the API server checks them in every other test.
+KUBECONFORM_FLAGS = -strict -summary -skip CustomResourceDefinition \
+	-kubernetes-version "$(ENVTEST_K8S_VERSION).0" \
+	-schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/$(K8S_SCHEMAS_COMMIT)/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+	-schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/$(CRD_SCHEMAS_COMMIT)/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+CHART_ALL_OPTIONS = --set prometheus.enable=true --set prometheus.rules.enable=true \
+	--set certmanager.enable=true --set networkPolicy.enable=true
+
+.PHONY: lint-chart
+lint-chart: kubeconform ## Lint the Helm chart and validate the rendered manifests, with default values and with all options on
+	"$(HELM)" lint --strict dist/chart
+	"$(HELM)" template arete dist/chart -n arete-system | "$(KUBECONFORM)" $(KUBECONFORM_FLAGS)
+	"$(HELM)" template arete dist/chart -n arete-system $(CHART_ALL_OPTIONS) | "$(KUBECONFORM)" $(KUBECONFORM_FLAGS)
+
 ##@ Build
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -o bin/manager ./cmd
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -184,16 +200,20 @@ $(LOCALBIN):
 
 ## Tool Binaries
 KUBECTL ?= kubectl
-KIND ?= kind
+HELM ?= helm
+KIND ?= $(LOCALBIN)/kind
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
+ACTIONLINT ?= $(LOCALBIN)/actionlint
+KUBECONFORM ?= $(LOCALBIN)/kubeconform
+# The file name carries the version, so a new version is built once and an
+# existing build is reused.
+GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-custom-$(GOLANGCI_LINT_VERSION)
 
 ## Tool Versions
-# 5.8.3 needs Go 1.27; raise together with the Go version in go.mod.
 # renovate: datasource=go depName=sigs.k8s.io/kustomize/kustomize/v5
-KUSTOMIZE_VERSION ?= v5.8.2
+KUSTOMIZE_VERSION ?= v5.8.3
 # Follows the Kubernetes library minor in go.mod (0.20 pairs with 0.35).
 # renovate: datasource=go depName=sigs.k8s.io/controller-tools
 CONTROLLER_TOOLS_VERSION ?= v0.20.1
@@ -210,7 +230,17 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
 
 # Keep in step with the version in .custom-gcl.yml.
 # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
-GOLANGCI_LINT_VERSION ?= v2.15.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
+# renovate: datasource=go depName=sigs.k8s.io/kind
+KIND_VERSION ?= v0.33.0
+# renovate: datasource=go depName=github.com/rhysd/actionlint
+ACTIONLINT_VERSION ?= v1.7.12
+# renovate: datasource=go depName=github.com/yannh/kubeconform
+KUBECONFORM_VERSION ?= v0.8.0
+# Schema repositories for kubeconform. They publish no releases.
+K8S_SCHEMAS_COMMIT = d1c4696e4196b30341bd6831f1eaead0585ce936
+CRD_SCHEMAS_COMMIT = 949aa8790a8382b195262b7b0655f7c91989fb62
+
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
@@ -235,14 +265,25 @@ $(ENVTEST): $(LOCALBIN)
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
 
 .PHONY: golangci-lint
-golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
-	@test -f .custom-gcl.yml && { \
-		echo "Building custom golangci-lint with plugins..." && \
-		$(GOLANGCI_LINT) custom --destination $(LOCALBIN) --name golangci-lint-custom && \
-		mv -f $(LOCALBIN)/golangci-lint-custom $(GOLANGCI_LINT); \
-	} || true
+golangci-lint: $(GOLANGCI_LINT) ## Build golangci-lint with the plugins from .custom-gcl.yml if necessary.
+$(GOLANGCI_LINT): .custom-gcl.yml | $(LOCALBIN)
+	$(call go-install-tool,$(LOCALBIN)/golangci-lint,github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
+	"$(LOCALBIN)/golangci-lint" custom --destination "$(LOCALBIN)" --name "$(notdir $@)"
+
+.PHONY: kind
+kind: $(KIND) ## Download kind locally if necessary.
+$(LOCALBIN)/kind: $(LOCALBIN)
+	$(call go-install-tool,$(LOCALBIN)/kind,sigs.k8s.io/kind,$(KIND_VERSION))
+
+.PHONY: actionlint
+actionlint: $(ACTIONLINT) ## Download actionlint locally if necessary.
+$(ACTIONLINT): $(LOCALBIN)
+	$(call go-install-tool,$(ACTIONLINT),github.com/rhysd/actionlint/cmd/actionlint,$(ACTIONLINT_VERSION))
+
+.PHONY: kubeconform
+kubeconform: $(KUBECONFORM) ## Download kubeconform locally if necessary.
+$(KUBECONFORM): $(LOCALBIN)
+	$(call go-install-tool,$(KUBECONFORM),github.com/yannh/kubeconform/cmd/kubeconform,$(KUBECONFORM_VERSION))
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary

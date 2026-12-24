@@ -1,0 +1,181 @@
+# Changelog
+
+Notable changes for people who install and operate arete. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/). Before 1.0.0, a minor version may
+contain breaking changes. They are listed under "Changed" or "Removed".
+
+To release, rename "Unreleased" to the new version with its date, add a new
+empty "Unreleased" section and update the links at the end. The release
+workflow refuses a tag without a section here and uses the section as the text
+of the GitHub release.
+
+## [Unreleased]
+
+### Added
+
+- Images and the chart are signed with cosign and carry a build provenance
+  attestation. Images also contain an SBOM. The README describes how to verify
+  them.
+- `manager --version`, and the version in the first log line of the manager.
+- Releases appear on GitHub with their changelog entry.
+- Security policy (`SECURITY.md`) and this changelog.
+
+### Changed
+
+- The wal-g validator image contains wal-g 3.0.8 (was 3.0.5), the version that
+  cnpg-plugin-wal-g 0.3.2 uses. It reads repositories written by older versions.
+  On a versioned bucket this version lists object versions. Credentials that may
+  read the bucket's versioning setting therefore also need
+  `s3:ListBucketVersions`. Without that permission validation fails with an
+  access error. `S3_ENABLE_VERSIONING: disabled` in `spec.s3.extraEnv` restores
+  the previous listing.
+- The wal-g validator image is based on Ubuntu 24.04 (was 22.04) and runs as a
+  non-root user by default.
+- The default restic validator image is `restic/restic:0.20.0` (was 0.18.1). It
+  reads repositories written by older versions. A sampled retrieval of an
+  initialised repository without any data now passes instead of failing.
+  `BackupCurrent` still reports such a repository as `RepositoryEmpty`.
+- Images are published for version tags only. Commits on the main branch no
+  longer publish `main` and `sha-` tags.
+- The `latest` tag no longer moves to prereleases.
+- A published version is never overwritten.
+
+### Security
+
+- Built with Go 1.27.5, which fixes five vulnerabilities in the standard library
+  that arete can reach: GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051
+  and GO-2026-7052.
+
+## [0.5.38] - 2026-11-25
+
+### Changed
+
+- The full inventory of a repository (object count and total size) is taken on
+  the first probe after a start or a change of the spec, then once per
+  `metadataValidationInterval`, and one hour after a failure. Before, every
+  probe listed the whole repository.
+- The inventory may take up to ten minutes (was two).
+
+## [0.5.37] - 2026-11-24
+
+### Fixed
+
+- After a restart, every repository is probed. Before, a few repositories with
+  frequent validation Jobs could keep the others from being probed, which then
+  kept their last status.
+
+## [0.5.36] - 2026-11-24
+
+### Added
+
+- Alert `AreteBackupRepositoryStateUnknown` for a state that stays unknown.
+- Conditions carry `observedGeneration`.
+
+### Changed
+
+- The manager logs JSON lines. `--zap-devel` brings back the readable format.
+- Leader election tolerates an API server that answers slowly for up to 45
+  seconds.
+- Metric series disappear when a repository is deleted or no longer has a backup.
+
+### Fixed
+
+- A backup lookup that fails is no longer recorded as an empty repository.
+  `BackupCurrent` becomes `Unknown` and the last known backup stays in the status.
+- A full retrieval (E4) that finds damaged data is recorded as failed. Before, it
+  was recorded as successful.
+- Each validation runs once per interval. Before, it ran twice.
+- Only one validation Job per repository runs at a time, so levels no longer
+  compete for the repository lock.
+- `sampledRetrievalInterval` without `sampledRetrievalObjects`, and a scheduled
+  E4 without storage class and size, are rejected by the API server.
+- The chart's CRD contains `autoCleanStaleLocks`, which was missing.
+- A force annotation with a date in the future is ignored.
+
+### Security
+
+- Values from the spec can no longer put a secret into a plain environment
+  variable, replace variables that arete sets, or run commands in the validator.
+- Validation Jobs count only if the `BackupRepository` controls them. Labels alone
+  are not enough.
+- Built with Go 1.26.11 and current dependencies, which fixes eleven reachable
+  vulnerabilities.
+
+## [0.5.35] - 2026-06-27
+
+### Fixed
+
+- `AreteValidationStopped` no longer fires for about a day after the manager
+  restarts.
+
+## [0.5.34] - 2026-06-26
+
+### Added
+
+- `autoCleanStaleLocks` for restic repositories: removes locks older than 30
+  minutes before a validation. The chart's CRD contains the field since 0.5.36.
+
+## [0.5.33] - 2026-06-26
+
+### Added
+
+- `arete.io/force-revalidate` and `arete.io/force-e4` accept Unix time in seconds.
+
+### Fixed
+
+- A force annotation that cannot be parsed is reported in the log. Before, it was
+  ignored without a message.
+
+## [0.5.32] - 2026-05-17
+
+### Fixed
+
+- The amount of data read by a full retrieval of a restic repository is measured
+  at the network interface.
+
+## [0.5.31] - 2026-05-17
+
+No changes for users.
+
+## [0.5.30] - 2026-05-17
+
+### Fixed
+
+- An on-demand full retrieval sets the `FullRetrievalCompleted` condition, is
+  recorded as started by hand, and reads the repository once instead of twice.
+
+## [0.5.29] - 2026-05-17
+
+### Fixed
+
+- The result of a finished full retrieval is always recorded.
+
+## [0.5.28] - 2026-05-17
+
+### Added
+
+- `arete.io/force-e4` starts a full retrieval on demand.
+
+## [0.5.27] - 2026-05-17
+
+### Changed
+
+- restic validations wait up to 15 minutes for a lock (was one minute).
+
+Older releases are described by the
+[commit history](https://github.com/TobiasHofmaenner/arete/commits/v0.5.26).
+
+[Unreleased]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.38...HEAD
+[0.5.38]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.37...v0.5.38
+[0.5.37]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.36...v0.5.37
+[0.5.36]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.35...v0.5.36
+[0.5.35]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.34...v0.5.35
+[0.5.34]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.33...v0.5.34
+[0.5.33]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.32...v0.5.33
+[0.5.32]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.31...v0.5.32
+[0.5.31]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.30...v0.5.31
+[0.5.30]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.29...v0.5.30
+[0.5.29]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.28...v0.5.29
+[0.5.28]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.27...v0.5.28
+[0.5.27]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.26...v0.5.27

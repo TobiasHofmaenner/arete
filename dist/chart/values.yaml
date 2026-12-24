@@ -116,4 +116,4 @@ validatorImages:
     tag: ""  # empty → defaults to .Chart.AppVersion (matches arete release)
   restic:
     repository: restic/restic
-    tag: "0.18.1"  # pinned upstream
+    tag: "0.20.0"  # pinned upstream

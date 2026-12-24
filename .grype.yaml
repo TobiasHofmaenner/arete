@@ -1,0 +1,8 @@
+# Configuration of the image scans in CI (grype reads this file on its own).
+# A scan fails on High and Critical findings that have a fix, see SECURITY.md.
+ignore:
+  # The wal-g binary is taken unchanged from the image of cnpg-plugin-wal-g, so
+  # only a new plugin release can fix the Go modules inside it. Renovate proposes
+  # such a release as soon as it exists.
+  - package:
+      location: "/usr/local/bin/wal-g"

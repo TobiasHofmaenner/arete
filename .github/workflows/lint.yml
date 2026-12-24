@@ -4,24 +4,50 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Clone the code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # The cache is written once per key, so each workflow gets its own key and
+      # this one also holds the compiled linter.
       - name: Setup Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .custom-gcl.yml
+            .github/workflows/lint.yml
 
       - name: Check linter configuration
         run: make lint-config
       - name: Run linter
         run: make lint
+
+      # Syntax, expressions and shell scripts of the workflows.
+      - name: Check the workflows
+        run: make lint-workflows
+      # Security of the workflows: permissions, injection, unpinned actions.
+      - name: Check the workflows for security problems
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # Print findings and fail, instead of uploading them to code scanning,
+          # which pull requests from forks may not do.
+          advanced-security: false
