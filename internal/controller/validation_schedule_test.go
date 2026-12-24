@@ -304,3 +304,83 @@ func TestSchedule_FirstRunsGoLevelByLevel(t *testing.T) {
 		}
 	})
 }
+
+// A level with a short interval is due again at every turn of its repository
+// when the queue is busy. The other levels get their turns all the same.
+func TestSchedule_FrequentLevelDoesNotStarveOthers(t *testing.T) {
+	for _, tc := range []struct {
+		limit  int
+		e2, e3 time.Duration // how long a run takes
+	}{{1, 2 * time.Minute, 4 * time.Minute}, {4, 9 * time.Minute, 10 * time.Minute}} {
+		t.Run(fmt.Sprintf("limit %d", tc.limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, begin := newSchedule(t, tc.limit, 30), time.Now()
+				for _, br := range s.repositories {
+					br.Spec.MetadataValidationInterval.Duration = time.Hour
+				}
+				s.run = func(_, level string) (time.Duration, bool) {
+					return map[string]time.Duration{labelLevelE2: tc.e2, labelLevelE3: tc.e3}[level], true
+				}
+				healthy := map[string]bool{}
+				s.seen = func(br *aretev1alpha1.BackupRepository) {
+					c := find(br, aretev1alpha1.ConditionHealthy)
+					if c.Status != metav1.ConditionTrue && healthy[br.Name] {
+						t.Fatalf("%s after %s: %s: %s", br.Name, time.Since(begin), c.Reason, c.Message)
+					}
+					healthy[br.Name] = c.Status == metav1.ConditionTrue
+				}
+				s.play(72 * time.Hour)
+				for name, ok := range healthy {
+					if !ok {
+						t.Errorf("%s was never healthy", name)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestLevelOrder(t *testing.T) {
+	now := time.Now()
+	ago := func(d time.Duration) *metav1.Time { return &metav1.Time{Time: now.Add(-d)} }
+	never := (*metav1.Time)(nil)
+	for _, tc := range []struct {
+		name       string
+		e2, e3, e4 *metav1.Time // the last good run, each interval is six hours
+		ended      string       // the level of a Job that ended an hour ago and is not in the status yet
+		want       string
+	}{
+		{"nothing ran yet", never, never, never, "", "e2 e3 e4"},
+		{"first E3 after the first E2", ago(7 * time.Hour), never, never, "", "e3 e2 e4"},
+		{"first E4 goes last", ago(7 * time.Hour), ago(8 * time.Hour), never, "", "e3 e2 e4"},
+		{"due longest", ago(7 * time.Hour), ago(8 * time.Hour), ago(9 * time.Hour), "", "e4 e3 e2"},
+		{"due at the same time", ago(7 * time.Hour), ago(7 * time.Hour), ago(7 * time.Hour), "", "e2 e3 e4"},
+		{"only E3 is due", ago(time.Hour), ago(7 * time.Hour), ago(time.Hour), "", "e3 e2 e4"},
+		{"E3 has just run", ago(7 * time.Hour), ago(8 * time.Hour), ago(time.Hour), labelLevelE3, "e2 e3 e4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			br := jobTestRepository()
+			six := metav1.Duration{Duration: 6 * time.Hour}
+			br.Spec.MetadataValidationInterval, br.Spec.SampledRetrievalInterval, br.Spec.FullRetrievalInterval = six, &six, &six
+			st := &br.Status
+			st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt = tc.e2, tc.e2
+			st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = tc.e3, tc.e3
+			if tc.e4 != nil {
+				st.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: *tc.e4}
+				st.VerifiedLastSuccessfulFullRetrievalAt = tc.e4
+			}
+			var jobs []batchv1.Job
+			if tc.ended != "" {
+				job := batchv1.Job{}
+				job.Labels = map[string]string{labelLevel: tc.ended}
+				job.Status.CompletionTime = ago(time.Hour)
+				job.Status.Conditions = []batchv1.JobCondition{
+					{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: *ago(time.Hour)}}
+				jobs = append(jobs, job)
+			}
+			if got := strings.Join(levelOrder(br, jobs, now), " "); got != tc.want {
+				t.Errorf("order = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

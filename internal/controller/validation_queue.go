@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -341,6 +342,31 @@ func (r *BackupRepositoryReconciler) lastAttempt(
 		}
 	}
 	return last
+}
+
+// levelOrder returns in which order the levels of br may use its turn: the one
+// that has been due longest first. A repository gets one turn per round of the
+// queue. When a round takes longer than the interval of a level, that level is
+// due at every turn, and in a fixed order the others would never run.
+//
+// A level that never ran goes before those that did, so that a first E3 follows
+// the first E2 directly. Only a first E4 goes last, because it takes long. jobs
+// holds the validation Jobs of br: one that has just ended counts as well.
+func levelOrder(br *aretev1alpha1.BackupRepository, jobs []batchv1.Job, now time.Time) []string {
+	levels := validationLevels(br)
+	names, rank := make([]string, 0, len(levels)), make(map[string]time.Time, len(levels))
+	last := now.Add(time.Second) // after everything that is due
+	for _, l := range levels {
+		l = l.afterJobs(slices.DeleteFunc(slices.Clone(jobs), func(j batchv1.Job) bool {
+			return j.Labels[labelLevel] != l.name
+		}))
+		names, rank[l.name] = append(names, l.name), last
+		if at, _ := l.dueAt(); l.due(now) && (l.lastRun != nil || l.name != labelLevelE4) {
+			rank[l.name] = at
+		}
+	}
+	slices.SortStableFunc(names, func(a, b string) int { return rank[a].Compare(rank[b]) })
+	return names
 }
 
 // maxConcurrentValidations returns the configured limit, or the default when

@@ -422,7 +422,8 @@ func (r *BackupRepositoryReconciler) writeStatus(
 //     They contend for the repository lock (restic check takes it
 //     exclusively), so overlapping runs fail each other and would report
 //     a healthy repository as invalid. A level that is due while another
-//     runs starts on a later reconcile, in the order E2, E3, E4.
+//     runs starts on a later reconcile: the one that has been due longest
+//     first (levelOrder), and forced runs in the order E2, E3, E4.
 //
 // p is the probe made in this reconcile. While it cannot reach the store no
 // Job is started, because its validator would fail for the same reason.
@@ -446,11 +447,25 @@ func (r *BackupRepositoryReconciler) runValidations(
 	// Unknown is treated as busy: better a late run than two at once.
 	busy := err != nil || firstActiveJob(jobs) != nil
 	free := !busy && p.Reachable
-	e2 = r.processE2(ctx, br, forceTS, force2, free)
-	free = free && !e2.jobActive && !e2.wait.queued()
-	e3 = r.processE3(ctx, br, list, forceTS, force3, free)
-	free = free && !e3.jobActive && !e3.wait.queued()
-	e4 = r.processE4(ctx, br, force4, free)
+	order := []string{labelLevelE2, labelLevelE3, labelLevelE4}
+	if !force2 && !force3 && !force4 {
+		order = levelOrder(br, jobsAtCurrentLocation(br, jobs), time.Now())
+	}
+	for _, level := range order {
+		var out *levelOutcome
+		switch level {
+		case labelLevelE2:
+			e2 = r.processE2(ctx, br, forceTS, force2, free)
+			out = &e2.levelOutcome
+		case labelLevelE3:
+			e3 = r.processE3(ctx, br, list, forceTS, force3, free)
+			out = &e3
+		case labelLevelE4:
+			e4 = r.processE4(ctx, br, force4, free)
+			out = &e4.levelOutcome
+		}
+		free = free && !out.jobActive && !out.wait.queued()
+	}
 	if !e2.wait.queued() && !e3.wait.queued() && !e4.wait.queued() {
 		r.queue.leave(br.Name)
 	}
