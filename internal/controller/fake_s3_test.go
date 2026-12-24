@@ -17,11 +17,16 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,9 +62,15 @@ type fakeS3 struct {
 	objectLock string
 	encryption string
 
-	// recursiveLists counts listings without a delimiter: the full walks of
-	// a prefix that the inventory makes.
+	// recursiveLists counts the full walks of a prefix: listings without a
+	// delimiter, each counted once however many pages it takes. Requests for
+	// a single key are not walks.
 	recursiveLists int
+	// pageSize limits a page of a recursive listing. 0 means 1000, like S3.
+	pageSize int
+	// onWalk, when set, is called for every page of a full walk, before it is
+	// answered and without holding the lock, so it can block.
+	onWalk func(r *http.Request)
 
 	srv *httptest.Server
 }
@@ -71,7 +82,7 @@ type fakeObject struct {
 
 const fakeS3Bucket = "backups"
 
-func newFakeS3(t *testing.T) *fakeS3 {
+func newFakeS3(t testing.TB) *fakeS3 {
 	t.Helper()
 	f := &fakeS3{
 		bucket:  fakeS3Bucket,
@@ -82,6 +93,41 @@ func newFakeS3(t *testing.T) *fakeS3 {
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// newFakeS3TLS returns a server that is reached over https, which the CRD
+// requires, and makes minio-go trust its certificate.
+func newFakeS3TLS(t testing.TB) *fakeS3 {
+	t.Helper()
+	f := newFakeS3(t)
+	f.srv = httptest.NewTLSServer(f)
+	t.Cleanup(f.srv.Close)
+	file := filepath.Join(t.TempDir(), "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})
+	if err := os.WriteFile(file, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", file)
+	return f
+}
+
+// walks returns how many full walks were started so far.
+func (f *fakeS3) walks() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recursiveLists
+}
+
+func (f *fakeS3) setOnWalk(fn func(r *http.Request)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onWalk = fn
+}
+
+func (f *fakeS3) deleteAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.objects)
 }
 
 // put stores an object under the given key.
@@ -136,6 +182,13 @@ func writeS3Error(w http.ResponseWriter, code string) {
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
+	onWalk := f.onWalk
+	f.mu.Unlock()
+	if onWalk != nil && isWalk(r.URL.Query()) {
+		onWalk(r)
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
@@ -160,7 +213,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				`<SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule>`+
 				`</ServerSideEncryptionConfiguration>`)
 	case key == "" && q.Get("list-type") == "2":
-		f.serveList(w, q.Get("prefix"), q.Get("delimiter"))
+		f.serveList(w, q)
 	case key != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		f.serveObject(w, r, key)
 	default:
@@ -181,15 +234,16 @@ func (f *fakeS3) serveSetting(w http.ResponseWriter, state, notConfiguredCode, b
 }
 
 type listBucketResult struct {
-	XMLName        xml.Name       `xml:"ListBucketResult"`
-	Name           string         `xml:"Name"`
-	Prefix         string         `xml:"Prefix"`
-	Delimiter      string         `xml:"Delimiter,omitempty"`
-	KeyCount       int            `xml:"KeyCount"`
-	MaxKeys        int            `xml:"MaxKeys"`
-	IsTruncated    bool           `xml:"IsTruncated"`
-	Contents       []listContent  `xml:"Contents"`
-	CommonPrefixes []commonPrefix `xml:"CommonPrefixes"`
+	XMLName               xml.Name       `xml:"ListBucketResult"`
+	Name                  string         `xml:"Name"`
+	Prefix                string         `xml:"Prefix"`
+	Delimiter             string         `xml:"Delimiter,omitempty"`
+	KeyCount              int            `xml:"KeyCount"`
+	MaxKeys               int            `xml:"MaxKeys"`
+	IsTruncated           bool           `xml:"IsTruncated"`
+	NextContinuationToken string         `xml:"NextContinuationToken,omitempty"`
+	Contents              []listContent  `xml:"Contents"`
+	CommonPrefixes        []commonPrefix `xml:"CommonPrefixes"`
 }
 
 type listContent struct {
@@ -204,23 +258,42 @@ type commonPrefix struct {
 	Prefix string `xml:"Prefix"`
 }
 
-func (f *fakeS3) serveList(w http.ResponseWriter, prefix, delimiter string) {
+// isWalk reports whether the request is part of a full walk: a listing
+// without a delimiter that does not ask for a single key.
+func isWalk(q url.Values) bool {
+	return q.Get("list-type") == "2" && q.Get("delimiter") == "" && q.Get("max-keys") != "1"
+}
+
+func (f *fakeS3) serveList(w http.ResponseWriter, q url.Values) {
+	prefix, delimiter, token := q.Get("prefix"), q.Get("delimiter"), q.Get("continuation-token")
 	if code, ok := f.listErr[prefix]; ok {
 		writeS3Error(w, code)
 		return
 	}
-	if delimiter == "" {
+	if isWalk(q) && token == "" {
 		f.recursiveLists++
+	}
+	page := 1000
+	if f.pageSize > 0 {
+		page = f.pageSize
+	}
+	if n, err := strconv.Atoi(q.Get("max-keys")); err == nil {
+		page = min(page, n)
 	}
 	keys := make([]string, 0, len(f.objects))
 	for k := range f.objects {
-		if strings.HasPrefix(k, prefix) {
+		// The continuation token is the last key of the previous page.
+		if strings.HasPrefix(k, prefix) && k > token {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 
-	out := listBucketResult{Name: f.bucket, Prefix: prefix, Delimiter: delimiter, MaxKeys: 1000}
+	out := listBucketResult{Name: f.bucket, Prefix: prefix, Delimiter: delimiter, MaxKeys: page}
+	if delimiter == "" && len(keys) > page {
+		keys = keys[:page]
+		out.IsTruncated, out.NextContinuationToken = true, keys[page-1]
+	}
 	seen := map[string]bool{}
 	for _, k := range keys {
 		rest := strings.TrimPrefix(k, prefix)

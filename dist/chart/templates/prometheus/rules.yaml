@@ -145,6 +145,27 @@ spec:
           {{`{{ $labels.br }}`}} in the last 24 hours. Either the
           controller is wedged or every E2 Job is failing.
 
+    # The full listing of a repository keeps failing or never gets its turn.
+    # Object count, size and SizeWithinBudget are then out of date, and E3
+    # of a wal-g repository cannot draw its sample. 48h is longer than any
+    # allowed metadataValidationInterval explains. The value is 0 as long as
+    # there is no complete listing at all; "for" leaves time for the first
+    # one, since repositories are listed one after the other.
+    - alert: AreteInventoryOutdated
+      expr: time() - arete_inventory_timestamp_seconds > 48 * 3600
+      for: 6h
+      labels:
+        severity: warning
+      annotations:
+        summary: "BackupRepository {{`{{ $labels.br }}`}} has no current inventory"
+        description: |
+          The last complete listing of {{`{{ $labels.br }}`}} is more than two
+          days old, or there has never been one. Look for "full listing
+          failed" in the controller log; a listing that takes longer than
+          ten minutes is aborted. If listings succeed and
+          status.observedInventory has no observedAt, the installed CRD is
+          older than the controller.
+
     # E4 throughput regression — paged early so you can investigate
     # before the next real DR. 30% drop vs 30d median trips it.
     #

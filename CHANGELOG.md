@@ -20,6 +20,9 @@ of the GitHub release.
 - `manager --version`, and the version in the first log line of the manager.
 - Releases appear on GitHub with their changelog entry.
 - Security policy (`SECURITY.md`) and this changelog.
+- `status.observedInventory.observedAt` and `status.observedLocation`: when the
+  inventory was taken, and which repository the status describes.
+- Metric `arete_inventory_timestamp_seconds` and alert `AreteInventoryOutdated`.
 
 ### Changed
 
@@ -40,6 +43,25 @@ of the GitHub release.
   longer publish `main` and `sha-` tags.
 - The `latest` tag no longer moves to prereleases.
 - A published version is never overwritten.
+- One repository is listed in full at a time. Those that are due wait in line
+  without occupying a worker, and the listings are spread over
+  `metadataValidationInterval`. A restart lists only what is due. After the
+  upgrade every repository is listed once more, one after the other. Until its
+  first listing, a repository with `expectedSizeBudget` shows
+  `SizeWithinBudget` and `Healthy` as `Unknown`.
+- Only a change of format, endpoint, bucket or prefix triggers a new inventory,
+  not every change of the spec. The numbers of the old location are removed at
+  once, also from the metrics.
+- A sampled retrieval of a wal-g repository draws its sample from the same
+  listing that renews the inventory. If the listing fails, it waits up to an
+  hour before the next attempt.
+
+### Fixed
+
+- A listing that was cut off between two pages counted as complete, with a
+  number of objects that was too small, down to zero.
+- An inventory of zero objects is checked again on every probe, so a repository
+  that has received data no longer counts as empty until the next inventory.
 
 ### Security
 

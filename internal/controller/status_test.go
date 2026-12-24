@@ -98,6 +98,14 @@ func TestApplyProbeToStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("an obsolete inventory is removed, not kept", func(t *testing.T) {
+		st := knownStatus()
+		applyProbeToStatus(&st, probeResult{Reachable: true, DetectedFormat: "restic", InventoryObsolete: true})
+		if st.ObservedInventory != nil {
+			t.Errorf("inventory = %+v", st.ObservedInventory)
+		}
+	})
+
 	t.Run("inventory is kept when the listing failed", func(t *testing.T) {
 		st := knownStatus()
 		applyProbeToStatus(&st, probeResult{Reachable: true, DetectedFormat: "restic", Inventory: nil})
@@ -330,6 +338,16 @@ func seriesFor(t *testing.T, c prometheus.Collector, name string) []map[string]s
 	return out
 }
 
+// gaugeValue returns the current value of a single gauge.
+func gaugeValue(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	var d dto.Metric
+	if err := g.Write(&d); err != nil {
+		t.Fatalf("write metric: %v", err)
+	}
+	return d.GetGauge().GetValue()
+}
+
 func TestPublishMetrics_DropsSeriesThatNoLongerApply(t *testing.T) {
 	br := testRepository(mtime(time.Now().Add(-time.Hour)))
 	br.Name = "metrics-stale-series"
@@ -377,7 +395,8 @@ func TestDeleteRepository_RemovesAllItsSeries(t *testing.T) {
 	for name, c := range map[string]prometheus.Collector{
 		"backup age": aretemetrics.BackupAgeSeconds, "condition state": aretemetrics.ConditionState,
 		"inventory objects": aretemetrics.InventoryObjects, "inventory bytes": aretemetrics.InventoryBytes,
-		"validation runs": aretemetrics.ValidationRunsTotal,
+		"inventory timestamp": aretemetrics.InventoryTimestamp,
+		"validation runs":     aretemetrics.ValidationRunsTotal,
 	} {
 		if n := len(seriesFor(t, c, br.Name)); n != 0 {
 			t.Errorf("%s: %d series left for the deleted repository", name, n)

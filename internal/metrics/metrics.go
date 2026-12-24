@@ -103,6 +103,18 @@ var (
 		[]string{"br", labelFormat},
 	)
 
+	// InventoryTimestamp mirrors observedInventory.observedAt. It is a point
+	// in time and not an age, so that time() - this keeps growing even if the
+	// repository is no longer reconciled. It is always present: 0 means that
+	// no complete listing is known, which must be visible, not absent.
+	InventoryTimestamp = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "arete_inventory_timestamp_seconds",
+			Help: "Unix time of the full listing behind arete_inventory_objects and arete_inventory_bytes; 0 if there is none.",
+		},
+		[]string{"br", labelFormat},
+	)
+
 	// ConditionState encodes each BackupRepository condition as a number:
 	//   1  = True (healthy / passing)
 	//   0  = False (broken — alert on this)
@@ -127,6 +139,7 @@ func init() {
 		BackupAgeSeconds,
 		InventoryObjects,
 		InventoryBytes,
+		InventoryTimestamp,
 		ConditionState,
 	)
 }
@@ -143,6 +156,7 @@ var perRepository = []interface {
 	BackupAgeSeconds,
 	InventoryObjects,
 	InventoryBytes,
+	InventoryTimestamp,
 	ConditionState,
 }
 

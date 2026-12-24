@@ -31,7 +31,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -85,10 +84,17 @@ type probeResult struct {
 	// LastSuccessfulBackup == nil means "no backup" only when this is nil.
 	BackupStateErr error
 
-	// Inventory is the result of the recursive LIST run alongside the
-	// E1 reachability check. nil if reachability failed (no point
-	// scanning a prefix we couldn't reach).
+	// Inventory is the result of a full listing made in this cycle, nil if
+	// there was none. probeRepository never sets it; the reconciler does when
+	// the listing is due and it is the repository's turn (see
+	// full_listing.go).
 	Inventory *aretev1alpha1.InventoryStatus
+
+	// InventoryObsolete says that the inventory in status does not describe
+	// the repository: it was taken at another location, or it says "empty"
+	// and the store holds an object. Without a new Inventory the old one is
+	// removed, not kept.
+	InventoryObsolete bool
 }
 
 // probeRepository runs one E1 cycle. Pure function over (spec, creds) — no
@@ -96,12 +102,10 @@ type probeResult struct {
 // signal the controller needs to set conditions; downstream computations
 // (BackupCurrent, ProbeHealthy rollup) live in the controller.
 //
-// withInventory adds the full recursive listing of the prefix. It is by far
-// the most expensive part (a wal-g repository with 100,000 objects is over
-// a hundred LIST calls) and is not needed to decide reachability or backup
-// freshness, so the caller requests it on its own, slower schedule.
+// It makes a handful of requests however large the repository is. The full
+// listing behind the inventory is separate, see full_listing.go.
 func probeRepository(
-	ctx context.Context, spec aretev1alpha1.BackupRepositorySpec, creds S3Credentials, withInventory bool,
+	ctx context.Context, spec aretev1alpha1.BackupRepositorySpec, creds S3Credentials,
 ) probeResult {
 	client, err := buildS3Client(spec.S3, creds)
 	if err != nil {
@@ -140,71 +144,8 @@ func probeRepository(
 	result.LatestBackup = latest
 	result.BackupStateErr = stateErr
 
-	// Phase 4: inventory, only when requested. Best-effort; if it fails we
-	// leave the field nil and the controller preserves the previous status.
-	if withInventory {
-		if inv, err := runInventoryProbe(ctx, client, spec); err == nil {
-			result.Inventory = inv
-		} else {
-			logf.FromContext(ctx).Error(err, "inventory listing failed; keeping the previous inventory")
-		}
-	}
-
 	return result
 }
-
-// runInventoryProbe walks the full prefix recursively to compute object
-// count, total bytes, and oldest/newest LastModified. Bounded by
-// inventoryTimeout — for repos with millions of objects this would need
-// to be paginated/sharded; the largest seen so far hold about 125,000.
-func runInventoryProbe(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (*aretev1alpha1.InventoryStatus, error) {
-	listCtx, cancel := context.WithTimeout(ctx, inventoryTimeout)
-	defer cancel()
-
-	var (
-		count   int64
-		bytes   int64
-		oldest  time.Time
-		newest  time.Time
-		hasTime bool
-	)
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
-		Prefix:    spec.S3.Prefix + "/",
-		Recursive: true,
-	}) {
-		if obj.Err != nil {
-			return nil, obj.Err
-		}
-		count++
-		bytes += obj.Size
-		if !hasTime || obj.LastModified.Before(oldest) {
-			oldest = obj.LastModified
-		}
-		if !hasTime || obj.LastModified.After(newest) {
-			newest = obj.LastModified
-		}
-		hasTime = true
-	}
-
-	out := &aretev1alpha1.InventoryStatus{
-		ObjectCount: count,
-		TotalBytes:  *resource.NewQuantity(bytes, resource.BinarySI),
-	}
-	if hasTime {
-		o := metav1.NewTime(oldest)
-		n := metav1.NewTime(newest)
-		out.OldestObject = &o
-		out.NewestObject = &n
-	}
-	return out, nil
-}
-
-// inventoryTimeout bounds one full listing. Two minutes was too little for
-// a repository with 100,000 objects once the store was busy; the listing now
-// runs a few times a day instead of on every probe, so it can take longer.
-const inventoryTimeout = 10 * time.Minute
 
 func buildS3Client(src aretev1alpha1.S3Source, creds S3Credentials) (*minio.Client, error) {
 	u, err := url.Parse(src.Endpoint)

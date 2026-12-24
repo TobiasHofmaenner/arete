@@ -22,12 +22,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math/rand"
-	"sort"
 	"strings"
 	"time"
-
-	"github.com/minio/minio-go/v7"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -71,19 +67,24 @@ func e3JobName(br *aretev1alpha1.BackupRepository) string {
 	return fmt.Sprintf("%s-%s", base, short)
 }
 
-// spawnE3Job creates an E3 sampled-retrieval Job. For wal-g, the
-// controller pre-computes the random sample list (S3 LIST is cheaper
-// than spawning a Job to do it); for restic the Job uses restic's own
-// `--read-data-subset` random sampling.
+// listFunc returns the full listing made in this reconcile, and makes it on
+// the first call. The error is errListingQueued or errListingHeldBack when
+// the repository may not be listed now.
+type listFunc func() (*fullListing, error)
+
+// spawnE3Job creates an E3 sampled-retrieval Job. For wal-g, the sample is
+// drawn from a full listing of the repository, which list provides; for
+// restic the Job uses restic's own `--read-data-subset` random sampling and
+// list is not called.
 func (r *BackupRepositoryReconciler) spawnE3Job(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 ) (*batchv1.Job, error) {
 	image, err := r.validatorImageFor(br.Spec.Format)
 	if err != nil {
 		return nil, err
 	}
 
-	cmd, args, env, err := r.e3CommandArgsEnv(ctx, br, creds)
+	cmd, args, env, err := e3CommandArgsEnv(br, list)
 	if err != nil {
 		return nil, err
 	}
@@ -131,8 +132,8 @@ func (r *BackupRepositoryReconciler) spawnE3Job(
 }
 
 // e3CommandArgsEnv builds per-format Job invocation parameters.
-func (r *BackupRepositoryReconciler) e3CommandArgsEnv(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials,
+func e3CommandArgsEnv(
+	br *aretev1alpha1.BackupRepository, list listFunc,
 ) (cmd, args []string, env []corev1.EnvVar, err error) {
 	// The CRD requires the count whenever the interval is set, but an object
 	// stored before that rule existed may lack it. Refuse; do not dereference.
@@ -145,10 +146,11 @@ func (r *BackupRepositoryReconciler) e3CommandArgsEnv(
 
 	switch br.Spec.Format {
 	case aretev1alpha1.BackupFormatWalg:
-		samples, err := r.pickWalgSamples(ctx, br, creds, target)
+		listing, err := list()
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("pick wal samples: %w", err)
 		}
+		samples := listing.walSample
 		if len(samples) == 0 {
 			return nil, nil, nil, fmt.Errorf("no WAL segments to sample")
 		}
@@ -207,58 +209,12 @@ func (r *BackupRepositoryReconciler) e3CommandArgsEnv(
 	return nil, nil, nil, fmt.Errorf("E3 not implemented for format %q", br.Spec.Format)
 }
 
-// pickWalgSamples LISTs <prefix>/wal_005/ and returns N random WAL
-// segment names (basename without extension, as wal-g wal-fetch expects).
-//
-// Filters out non-segment files: <prefix>/wal_005/ also contains
-// `.backup` history files (e.g. base_<lsn>.<offset>.backup.br) and
-// `.history` timeline files. wal-g wal-fetch only operates on plain
-// segment names (exactly 24 hex chars). Sampling those non-segments
-// would feed wal-g garbage and yield "corrupted chunk" decryption
-// errors — caught empirically against the test tenant.
-func (r *BackupRepositoryReconciler) pickWalgSamples(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, n int,
-) ([]string, error) {
-	mc, err := buildS3Client(br.Spec.S3, creds)
-	if err != nil {
-		return nil, err
-	}
-	listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	listPrefix := br.Spec.S3.Prefix + "/wal_005/"
-	var segments []string
-	for obj := range mc.ListObjects(listCtx, br.Spec.S3.Bucket, minio.ListObjectsOptions{
-		Prefix:    listPrefix,
-		Recursive: true,
-	}) {
-		if obj.Err != nil {
-			return nil, obj.Err
-		}
-		if name, ok := walgSegmentName(obj.Key, listPrefix); ok {
-			segments = append(segments, name)
-		}
-	}
-	if len(segments) == 0 {
-		return nil, nil
-	}
-
-	// Random N. We typically have thousands of WAL segments and N is
-	// in the 10..1000 range, so without-replacement via shuffle is fine.
-	if n > len(segments) {
-		n = len(segments)
-	}
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	rng.Shuffle(len(segments), func(i, j int) { segments[i], segments[j] = segments[j], segments[i] })
-	selected := segments[:n]
-	sort.Strings(selected) // deterministic order in the Job command line for log readability
-	return selected, nil
-}
-
 // walgSegmentName extracts the segment basename if `key` is a regular
 // WAL segment (exactly 24 hex chars, with a single compression extension).
 // Returns ok=false for .backup, .history, .partial, and any other
-// non-segment file types that share the wal_005/ prefix.
+// non-segment file types that share the wal_005/ prefix: wal-g wal-fetch
+// only accepts plain segment names. Keys outside listPrefix are not
+// segments either.
 func walgSegmentName(key, listPrefix string) (string, bool) {
 	base := strings.TrimPrefix(key, listPrefix)
 	// Strip the single compression extension (.br / .lzo / .gz / etc.)

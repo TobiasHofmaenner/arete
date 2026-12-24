@@ -220,7 +220,7 @@ func TestProcessE3_ReadsResultsEvenWhenItMayNotSpawn(t *testing.T) {
 
 	// allowSpawn=false: another level is running. The finished E3 Job is
 	// deleted ten minutes after it ends, so it has to be read now.
-	out := r.processE3(context.Background(), br, S3Credentials{}, time.Time{}, false, false)
+	out := r.processE3(context.Background(), br, nil, time.Time{}, false, false)
 	if out.completedResult == nil {
 		t.Fatal("the finished E3 Job was not read while spawning was blocked")
 	}
@@ -254,8 +254,7 @@ func TestProcessE4_FailedRunWithoutStatsIsRecorded(t *testing.T) {
 func TestE3Command_MissingObjectCountIsAnError(t *testing.T) {
 	br := jobTestRepository()
 	br.Spec.SampledRetrievalObjects = nil
-	r := jobTestReconciler(t)
-	if _, _, _, err := r.e3CommandArgsEnv(context.Background(), br, S3Credentials{}); err == nil {
+	if _, _, _, err := e3CommandArgsEnv(br, nil); err == nil {
 		t.Fatal("expected an error (and no panic) when the object count is missing")
 	}
 }
@@ -443,50 +442,5 @@ func TestRepositoryControllerOptions(t *testing.T) {
 	}
 	if o.MaxConcurrentReconciles < 2 {
 		t.Errorf("MaxConcurrentReconciles = %d; one worker cannot keep up with slow probes", o.MaxConcurrentReconciles)
-	}
-}
-
-func TestInventoryDue(t *testing.T) {
-	now := time.Now()
-	br := jobTestRepository() // metadataValidationInterval 6h
-	br.Generation = 3
-	r := &BackupRepositoryReconciler{}
-
-	if !r.inventoryDue(br, now) {
-		t.Fatal("first probe after a start must take the inventory")
-	}
-
-	r.recordInventory(br, now.Add(-10*time.Minute), true)
-	if r.inventoryDue(br, now) {
-		t.Error("ten minutes after a successful inventory it must not run again")
-	}
-
-	r.recordInventory(br, now.Add(-7*time.Hour), true)
-	if !r.inventoryDue(br, now) {
-		t.Error("after metadataValidationInterval the inventory is due again")
-	}
-
-	// A failed listing is retried, but not on every probe.
-	r.recordInventory(br, now.Add(-10*time.Minute), false)
-	if r.inventoryDue(br, now) {
-		t.Error("a failed inventory must not be retried ten minutes later")
-	}
-	r.recordInventory(br, now.Add(-61*time.Minute), false)
-	if !r.inventoryDue(br, now) {
-		t.Error("a failed inventory is due again after the retry interval")
-	}
-
-	// A changed spec may mean a new location: its numbers must be fresh.
-	r.recordInventory(br, now.Add(-time.Minute), true)
-	br.Generation = 4
-	if !r.inventoryDue(br, now) {
-		t.Error("a spec change must make the inventory due")
-	}
-
-	// Another repository is unaffected.
-	other := jobTestRepository()
-	other.Name = "other"
-	if !r.inventoryDue(other, now) {
-		t.Error("each repository has its own schedule")
 	}
 }

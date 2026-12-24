@@ -23,7 +23,7 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 
 | Level | What | Cost | Default |
 |---|---|---|---|
-| **E1** | Existence — bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`, observed inventory (object count + total bytes + oldest/newest) recorded | Trivial (S3 LIST + a few HEADs) | Always on (`probeInterval`) |
+| **E1** | Existence: bucket+prefix reachable, sentinel files present, recent backup within `maxBackupLag`. Separately, an inventory of the repository (object count + total bytes + oldest/newest) | Probe: trivial (a few small LISTs). Inventory: one LIST request per 1000 objects, see [Full listings](#full-listings) | Always on (`probeInterval`; inventory: `metadataValidationInterval`) |
 | **E2** | Metadata validation — the format's own validator accepts the metadata as well-formed (`wal-g backup-list`, `restic check`) | Low (small reads) | Always on (`metadataValidationInterval`) |
 | **E3** | Sampled retrieval — random subset of objects fully downloaded, decrypted, and verified. **Bounded by fixed object count, not percent**, so cost stays scale-invariant | Bandwidth: bounded by `sampledRetrievalObjects` | Opt-in (`sampledRetrievalInterval`) |
 | **E4** | Full retrieval — full restore-grade read written to a customer-specified PVC, throughput measured. Doubles as RTO performance baseline | Bandwidth: 100% of repo | Opt-in (`fullRetrievalInterval`) |
@@ -31,10 +31,23 @@ For each `BackupRepository` you declare, arete validates the repository at four 
 Beyond per-level validation, arete:
 
 - **Provides a unified inventory and health overview** of every backup repository in the cluster — `kubectl get br` shows status of E2/E3/E4 explicitly per repo
-- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_condition_state`
+- **Exposes Prometheus metrics**: `arete_validation_runs_total`, `arete_validation_duration_seconds`, `arete_e4_throughput_bytes_per_sec`, `arete_backup_age_seconds`, `arete_inventory_objects`, `arete_inventory_bytes`, `arete_inventory_timestamp_seconds`, `arete_condition_state`
 - **Ships a PrometheusRule** with alerts for unhealthy BRs, stale backups, validation halt, and E4 throughput regression
 - **Ships a Grafana dashboard** consuming all of the above
 - **Optionally drives downstream resources** via `BackupRepositoryConditional` — pick one of several manifests based on observed BR state (e.g., a Postgres cluster bootstraps via recovery vs initdb depending on whether backups exist)
+
+### Full listings
+
+Listing every object of a repository is the heaviest request arete makes. It is needed for the inventory and, for wal-g, to draw the random sample of E3. To keep the load on the store small:
+
+- **One repository at a time.** A repository that is due while another is being listed does its normal probe, waits in line without occupying a worker, and is listed as soon as its turn comes. The order is first come, first served.
+- **Spread over the interval.** Each repository is listed once per `metadataValidationInterval`, at a point in the interval that is derived from its name.
+- **Kept across restarts.** `status.observedInventory.observedAt` records when it was taken, `status.observedLocation` (format, endpoint, bucket and prefix) which repository it describes. After a restart only repositories that are due are listed. When the spec points to another repository, the old numbers are removed at once.
+- **One listing for both purposes.** A listing made for E3 also renews the inventory.
+
+A listing is aborted after ten minutes and repeated an hour later. The previous inventory stays, and `arete_inventory_timestamp_seconds` shows its age.
+
+An empty repository is recognised with a single request on every probe and does not wait in line.
 
 ### Status field provenance
 
@@ -209,11 +222,12 @@ Every reconcile cycle publishes:
 | `arete_backup_age_seconds{br,format}` | Gauge | Freshness alert input |
 | `arete_inventory_objects{br,format}` | Gauge | Repo growth tracking |
 | `arete_inventory_bytes{br,format}` | Gauge | Repo size tracking |
+| `arete_inventory_timestamp_seconds{br,format}` | Gauge | When the inventory was taken (Unix time); 0 if there is none. `time() - x` is its age |
 | `arete_condition_state{br,format,condition}` | Gauge | 1 / 0 / -1 per condition (universal alert input) |
 
 The Helm chart includes:
 - `ServiceMonitor` (gated by `prometheus.enable`)
-- `PrometheusRule` with 8 alerts covering Health rollup, Reachable, BackupCurrent, per-layer failures, validation halt, throughput regression (gated by `prometheus.rules.enable`)
+- `PrometheusRule` with 10 alerts covering Health rollup (False and Unknown), Reachable, BackupCurrent, per-layer failures, validation halt, outdated inventory, throughput regression (gated by `prometheus.rules.enable`)
 
 A Grafana dashboard JSON is shipped separately (see `dist/chart`); standard `grafana_dashboard: "1"` ConfigMap pickup pattern.
 
