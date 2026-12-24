@@ -904,6 +904,30 @@ func TestEmpty_RecreatedObjects(t *testing.T) {
 		c.wantRefusal(reasonUnproven, "changed during the decision")
 	})
 
+	t.Run("BackupRepository, after the decision", func(t *testing.T) {
+		l := startLifecycle(t, e2Only("recreated", time.Now().Add(-time.Hour)))
+		l.reconcile()
+		c := l.declare("db", time.Minute, nil)
+		c.wantDecision(slotHealthy)
+
+		old := l.get()
+		if err := l.r.Delete(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		again := &aretev1alpha1.BackupRepository{}
+		again.Name, again.UID, again.Generation, again.Spec = old.Name, "another", 1, old.Spec
+		again.CreationTimestamp = metav1.Now()
+		l.create(again)
+		c.wantDecision(slotHealthy) // not probed yet
+		l.reconcile()
+		c.wantDecision(slotHealthy) // no result yet
+		l.finish(labelLevelE2, 1, "Fatal: repository contains errors")
+		l.reconcile()
+		if got := c.decide().Status.Decided; got != whenDegraded {
+			t.Errorf("decided %q after a rejection, want %q", got, whenDegraded)
+		}
+	})
+
 	t.Run("BackupRepository, deleted during the decision", func(t *testing.T) {
 		l := startEmpty(t, "recreated")
 		l.reconcile()

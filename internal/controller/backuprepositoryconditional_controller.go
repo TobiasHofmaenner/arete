@@ -353,13 +353,12 @@ func deriveBRState(br *aretev1alpha1.BackupRepository) brState {
 	return brStateDegraded
 }
 
-// isHealthyUnknown reports whether the BR's Healthy condition is
-// explicitly Unknown (vs True, False, or absent). Used to distinguish
-// "we don't know yet" from "we know it's broken" at the BRC level — the
-// former is preserved through, the latter routed via whenDegraded.
+// isHealthyUnknown reports whether the BackupRepository has no verdict: its
+// Healthy condition is Unknown, or absent because the object has just been
+// created (again) and was not probed yet.
 func isHealthyUnknown(br *aretev1alpha1.BackupRepository) bool {
 	c := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionHealthy)
-	return c != nil && c.Status == metav1.ConditionUnknown
+	return c == nil || c.Status == metav1.ConditionUnknown
 }
 
 // slotHealthy is the slot name of whenHealthy, as recorded in status.decided.

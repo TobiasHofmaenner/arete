@@ -415,7 +415,7 @@ func TestIsHealthyUnknown(t *testing.T) {
 		cs   []metav1.Condition
 		want bool
 	}{
-		{"absent", nil, false},
+		{"absent", nil, true},
 		{"true", []metav1.Condition{{Type: aretev1alpha1.ConditionHealthy, Status: metav1.ConditionTrue}}, false},
 		{"false", []metav1.Condition{{Type: aretev1alpha1.ConditionHealthy, Status: metav1.ConditionFalse}}, false},
 		{"unknown", []metav1.Condition{{Type: aretev1alpha1.ConditionHealthy, Status: metav1.ConditionUnknown}}, true},
