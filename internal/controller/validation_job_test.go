@@ -295,18 +295,12 @@ func resultOf(r *BackupRepositoryReconciler, br *aretev1alpha1.BackupRepository,
 	return r.processE4(ctx, br, false, false).completedResult
 }
 
-var conditionOfLevel = map[string]string{
-	labelLevelE2: aretev1alpha1.ConditionMetadataValid,
-	labelLevelE3: aretev1alpha1.ConditionSampledIntegrityValid,
-	labelLevelE4: aretev1alpha1.ConditionFullRetrievalCompleted,
-}
-
 func TestOutOfMemory_IsNotAnInvalidBackup(t *testing.T) {
-	for level, condType := range conditionOfLevel {
+	for _, level := range []string{labelLevelE2, labelLevelE3, labelLevelE4} {
 		t.Run(level, func(t *testing.T) {
 			br := e4Repository()
 			job := failedJobWithLimit(level, br)
-			r := jobTestReconciler(t, job, killedPod(job, containerReasonOOMKilled))
+			r := jobTestReconciler(t, job, killedPod(job, "OOMKilled"))
 
 			got := resultOf(r, br, level)
 			if got == nil || got.Status != metav1.ConditionUnknown || got.Reason != aretev1alpha1.ReasonValidatorOutOfMemory {
@@ -315,48 +309,7 @@ func TestOutOfMemory_IsNotAnInvalidBackup(t *testing.T) {
 			if !strings.Contains(got.Message, "ran out of memory") || !strings.Contains(got.Message, "2Gi") {
 				t.Errorf("message = %q", got.Message)
 			}
-
-			// A problem that was found before is still there, however often
-			// later runs give no result.
-			known := metav1.Condition{Type: condType, Status: metav1.ConditionFalse,
-				Reason: aretev1alpha1.ReasonMetadataValidationFailed, Message: "pack 0815 is damaged"}
-			for range 3 {
-				br.Status.Conditions = []metav1.Condition{known}
-				got = resultOf(r, br, level)
-				if got.Status != metav1.ConditionFalse || got.Reason != known.Reason {
-					t.Fatalf("a known problem was replaced: %+v", got)
-				}
-				known.Message = got.Message
-			}
-			if strings.Count(got.Message, "ran out of memory") != 1 || !strings.HasPrefix(got.Message, "pack 0815 is damaged") {
-				t.Errorf("message = %q", got.Message)
-			}
 		})
-	}
-}
-
-func TestFailedRun_VerdictOfTheValidatorStays(t *testing.T) {
-	br := jobTestRepository()
-	job := failedJobWithLimit(labelLevelE2, br)
-	r := jobTestReconciler(t, job, killedPod(job, "Error"))
-	got := resultOf(r, br, labelLevelE2)
-	if got == nil || got.Status != metav1.ConditionFalse || got.Reason != aretev1alpha1.ReasonMetadataValidationFailed {
-		t.Fatalf("got %+v, want False/%s", got, aretev1alpha1.ReasonMetadataValidationFailed)
-	}
-}
-
-func TestFailedRun_DeadlineSaysSo(t *testing.T) {
-	br := jobTestRepository()
-	job := failedJobWithLimit(labelLevelE3, br)
-	job.Spec.ActiveDeadlineSeconds = new(int64(1800))
-	job.Status.Conditions[0].Reason = batchv1.JobReasonDeadlineExceeded
-	got := resultOf(jobTestReconciler(t, job), br, labelLevelE3)
-	if got == nil || got.Status != metav1.ConditionUnknown ||
-		got.Reason != aretev1alpha1.ReasonValidationDeadlineExceeded {
-		t.Fatalf("got %+v, want Unknown/%s", got, aretev1alpha1.ReasonValidationDeadlineExceeded)
-	}
-	if !strings.Contains(got.Message, "30m0s") {
-		t.Errorf("message = %q", got.Message)
 	}
 }
 
@@ -365,7 +318,7 @@ func TestFailedRun_DeadlineSaysSo(t *testing.T) {
 func TestOutOfMemory_SurvivesAFailedRequest(t *testing.T) {
 	br := jobTestRepository()
 	job := failedJobWithLimit(labelLevelE2, br)
-	r := jobTestReconciler(t, job, killedPod(job, containerReasonOOMKilled))
+	r := jobTestReconciler(t, job, killedPod(job, "OOMKilled"))
 	failures := 1
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, opts ...client.ListOption) error {
@@ -376,8 +329,9 @@ func TestOutOfMemory_SurvivesAFailedRequest(t *testing.T) {
 			return c.List(ctx, l, opts...)
 		},
 	})
-	if got := r.runOutOfMemory(context.Background(), job); got == nil {
-		t.Fatal("the reason was lost")
+	got := resultOf(r, br, labelLevelE2)
+	if got == nil || got.Reason != aretev1alpha1.ReasonValidatorOutOfMemory {
+		t.Fatalf("the reason was lost: %+v", got)
 	}
 }
 
@@ -388,7 +342,7 @@ func TestRestoreDecision_UnaffectedByRunsWithoutVerdict(t *testing.T) {
 	r, br := waitingRepository(t, "decision", runningJobOf(namedRepository("other", time.Hour)))
 	oomJob := failedJobWithLimit(labelLevelE2, br)
 	oomJob.Labels[labelOwnerName] = br.Name
-	for _, o := range []client.Object{oomJob, killedPod(oomJob, containerReasonOOMKilled)} {
+	for _, o := range []client.Object{oomJob, killedPod(oomJob, "OOMKilled")} {
 		o.SetResourceVersion("")
 		if err := r.Create(context.Background(), o); err != nil {
 			t.Fatal(err)

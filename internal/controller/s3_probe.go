@@ -90,10 +90,10 @@ type probeResult struct {
 	// full_listing.go).
 	Inventory *aretev1alpha1.InventoryStatus
 
-	// InventoryObsolete says that the inventory in status does not describe
-	// the repository: it was taken at another location, or it says "empty"
-	// and the store holds an object. Without a new Inventory the old one is
-	// removed, not kept.
+	// InventoryObsolete says that the inventory in status says "empty" and the
+	// store holds an object. Without a new Inventory the old one is removed,
+	// not kept. (That of another location is gone already, see
+	// discardObsoleteResults.)
 	InventoryObsolete bool
 }
 

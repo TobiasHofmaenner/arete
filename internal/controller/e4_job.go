@@ -80,14 +80,6 @@ func e4JobName(br *aretev1alpha1.BackupRepository) string {
 	return fmt.Sprintf("%s-%s", base, short)
 }
 
-// lastFullRetrievalAt returns when the last E4 run finished, or nil.
-func lastFullRetrievalAt(br *aretev1alpha1.BackupRepository) *metav1.Time {
-	if br.Status.LastFullRetrieval == nil {
-		return nil
-	}
-	return &br.Status.LastFullRetrieval.CompletedAt
-}
-
 // e4WorkVolumeName names the volume a full retrieval writes to.
 const e4WorkVolumeName = "work"
 
@@ -171,6 +163,13 @@ func (r *BackupRepositoryReconciler) removeLegacyE4Claim(
 func (r *BackupRepositoryReconciler) spawnE4Job(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, forced bool,
 ) (*batchv1.Job, error) {
+	// The CRD does not require these two, because they only matter when E4
+	// runs. A pending force annotation stays, so the run starts as soon as the
+	// spec is complete.
+	if br.Spec.FullRetrievalStorageClass == nil || br.Spec.FullRetrievalPVCSize == nil {
+		return nil, &setupError{aretev1alpha1.ReasonValidationSetupFailed,
+			"a full retrieval needs spec.fullRetrievalStorageClass and spec.fullRetrievalPVCSize"}
+	}
 	cmd, args, env, err := r.e4CommandArgsEnv(br)
 	if err != nil {
 		return nil, err

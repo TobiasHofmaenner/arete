@@ -30,21 +30,34 @@ import (
 )
 
 const (
-	// labelFormat is the metric label carrying the backup format (restic, walg).
-	labelFormat = "format"
-	// labelLevel is the metric label carrying the validation level (e2, e3, e4).
-	labelLevel = "level"
+	labelFormat = "format" // the backup format (restic, walg)
+	labelLevel  = "level"  // the validation level (e2, e3, e4)
 )
 
 var (
 	// ValidationRunsTotal counts completed E2/E3/E4 Jobs by outcome.
-	// Labels: br, format, level (e2|e3|e4), result (success|failure).
+	// Labels: br, format, level (e2|e3|e4), result: success, failure (the
+	// validator rejected the repository) or incomplete (it was stopped before
+	// it gave an answer).
 	ValidationRunsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "arete_validation_runs_total",
 			Help: "Total completed E2/E3/E4 validation Jobs by outcome.",
 		},
 		[]string{"br", labelFormat, labelLevel, "result"},
+	)
+
+	// ValidationValidUntil is the time at which the last good result of a
+	// level expires, as a Unix timestamp. Compare it with time(): once it has
+	// passed, no validation succeeded within the level's interval plus its
+	// allowance, whether or not arete is still reconciling the repository.
+	// Absent for a level without a good result or without an interval.
+	ValidationValidUntil = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "arete_validation_valid_until_timestamp_seconds",
+			Help: "Unix time at which the last successful validation of a level expires.",
+		},
+		[]string{"br", labelFormat, labelLevel},
 	)
 
 	// ValidationDurationSeconds tracks Job wall-clock time. Buckets cover
@@ -122,7 +135,7 @@ var (
 	// ConditionState encodes each BackupRepository condition as a number:
 	//   1  = True (healthy / passing)
 	//   0  = False (broken — alert on this)
-	//   -1 = Unknown (in flight, never run, or skipped)
+	//   -1 = Unknown (no current answer: never run, could not run, too old)
 	// One time series per (br, format, condition). The full condition
 	// taxonomy from the CRD is exposed.
 	ConditionState = prometheus.NewGaugeVec(
@@ -151,6 +164,7 @@ var (
 func init() {
 	metrics.Registry.MustRegister(
 		ValidationRunsTotal,
+		ValidationValidUntil,
 		ValidationDurationSeconds,
 		E4ThroughputBPS,
 		E4BytesTransferred,
@@ -169,6 +183,7 @@ var perRepository = []interface {
 	DeletePartialMatch(prometheus.Labels) int
 }{
 	ValidationRunsTotal,
+	ValidationValidUntil,
 	ValidationDurationSeconds,
 	E4ThroughputBPS,
 	E4BytesTransferred,

@@ -418,17 +418,45 @@ const (
 	ReasonBackupLagExceeded     = "BackupLagExceeded"
 	ReasonSizeBudgetExceeded    = "SizeBudgetExceeded"
 
-	// E2-E4 failures
+	// E2-E4 failures: the validator ran and rejected the repository. These
+	// are the only reasons a level is reported as False.
 	ReasonMetadataValidationFailed = "MetadataValidationFailed"
 	ReasonSampledIntegrityFailed   = "SampledIntegrityFailed"
 	ReasonFullRetrievalFailed      = "FullRetrievalFailed"
-	ReasonValidatorImageMissing    = "ValidatorImageMissing"
 
-	// E2-E4 runs that were stopped before the validator gave an answer: it was
-	// killed for its memory use, or the Job reached its deadline. That says
-	// nothing about the repository and is reported as Unknown.
-	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
+	// E2-E4 without an answer: always reported as Unknown. arete has no
+	// evidence against the backup, and none for it that is recent enough.
+
+	// ReasonValidationOverdue: the last good result is older than the level's
+	// interval allows and no newer one arrived.
+	ReasonValidationOverdue = "ValidationOverdue"
+	// ReasonLocationChanged: the spec points at another repository than the
+	// one the results belonged to; the new one has not been validated yet.
+	ReasonLocationChanged = "LocationChanged"
+
+	// No Job could be created: arete has no validator image configured, could
+	// not prepare the run, or the API server refused the Job (quota, admission,
+	// missing namespace, permissions).
+	ReasonValidatorImageMissing = "ValidatorImageMissing"
+	ReasonValidationSetupFailed = "ValidationSetupFailed"
+	ReasonValidationJobRefused  = "ValidationJobRefused"
+
+	// The Job exists but its validator did not start.
+	ReasonValidatorPodMissing        = "ValidatorPodMissing"
+	ReasonValidatorPodUnschedulable  = "ValidatorPodUnschedulable"
+	ReasonValidatorImagePullFailed   = "ValidatorImagePullFailed"
+	ReasonValidatorConfigError       = "ValidatorConfigError"
+	ReasonValidatorVolumeUnavailable = "ValidatorVolumeUnavailable"
+	ReasonValidatorPodNotStarted     = "ValidatorPodNotStarted"
+
+	// The validator started but was stopped before it could give an answer.
 	ReasonValidationDeadlineExceeded = "ValidationDeadlineExceeded"
+	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
+	ReasonValidationInterrupted      = "ValidationInterrupted"
+
+	// ReasonValidationPending: an earlier attempt gave no answer and a new
+	// run is in progress.
+	ReasonValidationPending = "ValidationPending"
 
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)
 	ReasonLayerTwoNotYetAvailable = "LayerTwoNotYetAvailable"
@@ -484,9 +512,14 @@ type BackupRepositoryStatus struct {
 
 	// observedLocation identifies the repository this status describes: the
 	// format, endpoint, bucket and prefix, in a normalised form. When the spec
-	// points somewhere else, the inventory of the old location is removed.
+	// points somewhere else, arete drops the results of the old location.
 	// +optional
 	ObservedLocation string `json:"observedLocation,omitempty"`
+
+	// locationChangedAt is when arete last noticed that the spec points at a
+	// different repository than before. Unset if that never happened.
+	// +optional
+	LocationChangedAt *metav1.Time `json:"locationChangedAt,omitempty"`
 
 	// observedInventory is arete's direct measurement of repository contents,
 	// from a full listing. Recomputed once per metadataValidationInterval, at
@@ -501,16 +534,35 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedGrowth *GrowthStatus `json:"observedGrowth,omitempty"`
 
-	// verifiedLastValidationAt is when the most recent successful E2 run
-	// completed.
+	// verifiedLastValidationAt is when the most recent E2 run finished,
+	// whatever its outcome. The MetadataValid condition carries the outcome.
+	// For "when was this last proven good" read
+	// verifiedLastSuccessfulValidationAt.
 	// +optional
 	VerifiedLastValidationAt *metav1.Time `json:"verifiedLastValidationAt,omitempty"`
 
-	// verifiedLastSampledRetrievalAt is when the most recent E3 sampled
-	// retrieval Job completed (success or failure — separate condition
-	// SampledIntegrityValid carries the outcome).
+	// verifiedLastSuccessfulValidationAt is when the most recent E2 run that
+	// found the metadata valid finished. A failed run does not change it.
+	// +optional
+	VerifiedLastSuccessfulValidationAt *metav1.Time `json:"verifiedLastSuccessfulValidationAt,omitempty"`
+
+	// verifiedLastSampledRetrievalAt is when the most recent E3 run finished,
+	// whatever its outcome. The SampledIntegrityValid condition carries the
+	// outcome. For "when was this last proven good" read
+	// verifiedLastSuccessfulSampledRetrievalAt.
 	// +optional
 	VerifiedLastSampledRetrievalAt *metav1.Time `json:"verifiedLastSampledRetrievalAt,omitempty"`
+
+	// verifiedLastSuccessfulSampledRetrievalAt is when the most recent E3 run
+	// that read every sampled object finished. A failed run does not change it.
+	// +optional
+	VerifiedLastSuccessfulSampledRetrievalAt *metav1.Time `json:"verifiedLastSuccessfulSampledRetrievalAt,omitempty"`
+
+	// verifiedLastSuccessfulFullRetrievalAt is when the most recent E4 run that
+	// retrieved the whole backup finished. A failed run does not change it;
+	// lastFullRetrieval describes the most recent run, whatever its outcome.
+	// +optional
+	VerifiedLastSuccessfulFullRetrievalAt *metav1.Time `json:"verifiedLastSuccessfulFullRetrievalAt,omitempty"`
 
 	// lastFullRetrieval is the result of the most recent E4 Job. Stays nil
 	// until E4 has been enabled and run at least once.
@@ -572,7 +624,8 @@ const AnnotationForceE4 = "arete.io/force-e4"
 // E2/E3/E4 columns surface each validation depth explicitly. A blank
 // cell means the layer isn't configured for this BR (e.g. no
 // sampledRetrievalInterval set → E3 doesn't run → empty cell). True
-// = last run passed; False = last run failed. The Health column
+// = proven good, recently enough; False = the validator rejected the
+// repository; Unknown = arete has no current answer. The Health column
 // rolls up everything that IS configured; per-layer columns tell
 // you WHICH layers are running.
 // +kubebuilder:printcolumn:name="E2",type=string,JSONPath=`.status.conditions[?(@.type=="MetadataValid")].status`

@@ -291,14 +291,16 @@ var _ = Describe("The manager under its generated role", func() {
 		Expect(err).NotTo(HaveOccurred())
 		clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 		Expect(err).NotTo(HaveOccurred())
-		Expect((&BackupRepositoryReconciler{
+		repositories := &BackupRepositoryReconciler{
 			Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(),
+			Recorder:                 mgr.GetEventRecorder("arete"),
 			ValidatorImages:          ValidatorImages{Restic: "restic:test"},
 			MaxConcurrentValidations: 1,
 			PodLogs: func(ctx context.Context, ns, name string, lines int64) (io.ReadCloser, error) {
 				return clientset.CoreV1().Pods(ns).GetLogs(name, &corev1.PodLogOptions{TailLines: &lines}).Stream(ctx)
 			},
-		}).SetupWithManager(mgr)).To(Succeed())
+		}
+		Expect(repositories.SetupWithManager(mgr)).To(Succeed())
 		Expect((&BackupRepositoryConditionalReconciler{
 			Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
 		}).SetupWithManager(mgr)).To(Succeed())
@@ -391,6 +393,9 @@ var _ = Describe("The manager under its generated role", func() {
 			Expect(s.Annotations).To(BeEmpty(), "annotations can hold the content of Secret %s", s.Name)
 		}
 
+		By("reading events, which it does when a validator does not start for ten minutes")
+		_, _ = repositories.latestWarning(ctx, namespace, "none")
+
 		By("comparing the requests with the roles")
 		unusedOnPurpose := []string{
 			// Served by the cache. "list" grants the same access.
@@ -407,6 +412,7 @@ var _ = Describe("The manager under its generated role", func() {
 			permission("update", aretev1alpha1.GroupVersion.Group, "backuprepositoryconditionals/finalizers"),
 			// Only when the same event repeats.
 			permission("patch", "", "events"),
+			permission("patch", "events.k8s.io", "events"),
 		}
 		Eventually(func(g Gomega) {
 			used, forbidden := recorder.snapshot()

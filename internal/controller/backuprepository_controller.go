@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -91,9 +92,8 @@ type BackupRepositoryReconciler struct {
 	client.Client
 	Scheme          *runtime.Scheme
 	ValidatorImages ValidatorImages
-	// APIReader reads from the API server, past the cache. The limit on
-	// validation Jobs needs it: a Job created a moment ago must count. When
-	// nil, Client is used.
+	// APIReader reads from the API server, past the cache, see liveReader.
+	// When nil, Client is used.
 	APIReader client.Reader
 	// MaxConcurrentValidations is how many validation Jobs may run in the
 	// cluster at the same time. Zero means DefaultMaxConcurrentValidations.
@@ -101,10 +101,12 @@ type BackupRepositoryReconciler struct {
 	// JobResources are the resource requests and limits of every validator
 	// container.
 	JobResources corev1.ResourceRequirements
-	// PodLogs streams logs from a pod (injected at startup to keep the
-	// controller package free of client-go imports). Optional; when nil,
-	// MetadataValid messages omit the validator's stderr.
+	// PodLogs streams logs from a pod (injected at startup, so tests can
+	// replace it). Optional; when nil, MetadataValid messages omit the
+	// validator's stderr.
 	PodLogs PodLogStreamer
+	// Recorder emits Kubernetes Events. When nil, none are emitted.
+	Recorder events.EventRecorder
 
 	// credsTransient tracks when each BR first saw its credentials
 	// Secret missing. Populated on first NotFound, cleared on successful
@@ -140,7 +142,10 @@ type BackupRepositoryReconciler struct {
 //     OwnerReferencesPermissionEnforcement).
 //   - secrets get: read the credentials. list and watch: metadata only, to
 //     react to a rotation.
-//   - pods list and pods/log get: read a finished validator's result.
+//   - pods list and pods/log get: read a finished validator's result, and why
+//     one does not start.
+//   - events list: the same, for causes that appear nowhere else.
+//   - events.k8s.io events create and patch: report changes as Events.
 //   - persistentvolumeclaims get and delete: remove the volume an earlier
 //     version kept per repository (removeLegacyE4Claim).
 //
@@ -152,6 +157,8 @@ type BackupRepositoryReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=list
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -180,6 +187,19 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// before is what the status holds in the API server. Everything below
+	// changes br.Status in memory; writeStatus patches the difference.
+	before := br.DeepCopy()
+	adoptSuccessTimes(&br)
+	if note := discardObsoleteResults(&br, time.Now()); note != "" {
+		// Write this at once: probing the new location can take minutes, and
+		// until then the status would describe the old one.
+		if err := r.announceLocationChange(ctx, before, &br, note); err != nil {
+			return ctrl.Result{}, err
+		}
+		before = br.DeepCopy()
+	}
+
 	creds, err := r.resolveCredentials(ctx, &br)
 	if err != nil {
 		// It cannot validate now, so it must not hold up the queue.
@@ -206,7 +226,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			log.Info("credentials unavailable beyond tolerance; flipping status",
 				"elapsed", elapsed, "err", err)
 		}
-		return r.recordCredentialsFailure(ctx, &br, err)
+		return r.recordCredentialsFailure(ctx, before, &br, err)
 	}
 
 	// Credentials OK — drop any tolerance counter for this BR.
@@ -251,8 +271,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	// Full listing: made when the inventory is due or when E3 needs a sample,
 	// and at most once per reconcile.
-	known := currentInventory(&br)
-	probe.InventoryObsolete = known == nil
+	known := br.Status.ObservedInventory
 	due := r.inventoryDue(&br, known, time.Now())
 	list := sync.OnceValues(func() (*fullListing, error) {
 		l, err := r.listRepository(ctx, &br, creds, known, due, &probe, forceTS)
@@ -293,14 +312,63 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		honoredForceE4At = &t
 	}
 
-	if err := r.applyStatus(ctx, &br, probe, e2, e3, e4, honoredForceAt, honoredForceE4At); err != nil {
+	if err := r.applyStatus(ctx, before, &br, probe, e2, e3, e4, honoredForceAt, honoredForceE4At); err != nil {
 		log.Error(err, "failed to update status")
 		return ctrl.Result{}, err
 	}
 
-	publishMetrics(&br)
+	publishWaits(&br, map[string]*validationWait{
+		labelLevelE2: e2.wait, labelLevelE3: e3.wait, labelLevelE4: e4.wait,
+	})
 
-	return ctrl.Result{RequeueAfter: br.Spec.ProbeInterval.Duration}, nil
+	return ctrl.Result{RequeueAfter: requeueAfter(&br, e2.levelOutcome, e3, e4.levelOutcome)}, nil
+}
+
+// requeueAfter returns when to look at the repository again: after the probe
+// interval, or earlier when a level waits for its validator to start.
+func requeueAfter(br *aretev1alpha1.BackupRepository, levels ...levelOutcome) time.Duration {
+	next := br.Spec.ProbeInterval.Duration
+	for _, out := range levels {
+		if out.recheckAfter > 0 {
+			next = min(next, out.recheckAfter)
+		}
+	}
+	return next
+}
+
+// announceLocationChange writes a status whose results were just dropped by
+// discardObsoleteResults.
+func (r *BackupRepositoryReconciler) announceLocationChange(
+	ctx context.Context, before, br *aretev1alpha1.BackupRepository, note string,
+) error {
+	logf.FromContext(ctx).Info("location changed; dropping the results of the old location", "change", note)
+	if err := r.writeStatus(ctx, before, br, nil); err != nil {
+		return err
+	}
+	r.event(br, corev1.EventTypeNormal, eventLocationChanged, eventActionDropOldResult,
+		note+"; the results of the old location were dropped")
+	return nil
+}
+
+// writeStatus patches the status with everything that changed since before,
+// and then publishes it as metrics and events, so that all three always say
+// the same.
+func (r *BackupRepositoryReconciler) writeStatus(
+	ctx context.Context, before, br *aretev1alpha1.BackupRepository, rejected []validationLevel,
+) error {
+	br.Status.ObservedGeneration = br.Generation
+	br.Status.ObservedLocation = repositoryLocation(br.Spec)
+	if err := r.Status().Patch(ctx, br, client.MergeFrom(before)); err != nil {
+		return err
+	}
+	if old := before.Status.ObservedLocation; old != "" && old != br.Status.ObservedLocation {
+		// The series carry the format, which is part of the location. Without
+		// this, those of the old format would stay at their last value.
+		aretemetrics.DeleteRepository(br.Name)
+	}
+	publishMetrics(br)
+	r.recordChanges(br, before.Status.Conditions, rejected)
+	return nil
 }
 
 // runValidations reads the results of the validation Jobs of br and starts the
@@ -322,7 +390,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 func (r *BackupRepositoryReconciler) runValidations(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 	forceTS time.Time, force2, force3, force4 bool,
-) (e2 e2Outcome, e3 e3Outcome, e4 e4Outcome) {
+) (e2 e2Outcome, e3 levelOutcome, e4 e4Outcome) {
 	log := logf.FromContext(ctx)
 	busy, err := r.validationJobInFlight(ctx, br)
 	if err != nil {
@@ -338,9 +406,6 @@ func (r *BackupRepositoryReconciler) runValidations(
 	if !e2.wait.queued() && !e3.wait.queued() && !e4.wait.queued() {
 		r.queue.leave(br.Name)
 	}
-	publishWaits(br, map[string]*validationWait{
-		labelLevelE2: e2.wait, labelLevelE3: e3.wait, labelLevelE4: e4.wait,
-	})
 
 	if !busy && !e4.jobActive {
 		if err := r.removeLegacyE4Claim(ctx, br); err != nil {
@@ -451,8 +516,10 @@ func (r *BackupRepositoryReconciler) clearForceE4Annotation(
 		return nil
 	}
 	// JSON merge patch: setting the annotation key to null deletes it.
+	// Patch a copy: the client writes the server's answer into the object,
+	// which would undo status changes made in this reconcile.
 	patch := []byte(`{"metadata":{"annotations":{"` + aretev1alpha1.AnnotationForceE4 + `":null}}}`)
-	return r.Patch(ctx, br, client.RawPatch(types.MergePatchType, patch))
+	return r.Patch(ctx, br.DeepCopy(), client.RawPatch(types.MergePatchType, patch))
 }
 
 // resolveForceE4 parses the `arete.io/force-e4` annotation. Returns
@@ -537,6 +604,16 @@ func publishMetrics(br *aretev1alpha1.BackupRepository) {
 		}
 		aretemetrics.ConditionState.WithLabelValues(br.Name, format, c.Type).Set(v)
 	}
+
+	// A point in time, not an age: Prometheus can tell that it has passed even
+	// when arete no longer reconciles this repository.
+	for _, l := range validationLevels(br) {
+		if until, ok := l.validUntil(br.Spec.ProbeInterval.Duration); ok {
+			aretemetrics.ValidationValidUntil.WithLabelValues(br.Name, format, l.name).Set(float64(until.Unix()))
+		} else {
+			aretemetrics.ValidationValidUntil.DeleteLabelValues(br.Name, format, l.name)
+		}
+	}
 	// Conditions that were removed from status (a level was disabled, the
 	// size budget was unset) must not keep their last value as a series.
 	for _, t := range allConditionTypes {
@@ -561,14 +638,17 @@ var allConditionTypes = []string{
 	aretev1alpha1.ConditionHealthy,
 }
 
+// Values of the result label of arete_validation_runs_total.
+const (
+	runSucceeded  = "success"
+	runRejected   = "failure"
+	runIncomplete = "incomplete" // stopped before it gave an answer
+)
+
 // recordValidationRun bumps the run counter + duration histogram for a
-// finished E2/E3/E4 Job. Called from each ingestE*Result.
-func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, job *batchv1.Job) {
+// finished E2/E3/E4 Job.
+func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, job *batchv1.Job, result string) {
 	format := string(br.Spec.Format)
-	result := "success"
-	if !jobSucceeded(job) {
-		result = "failure"
-	}
 	aretemetrics.ValidationRunsTotal.WithLabelValues(br.Name, format, level, result).Inc()
 
 	if job.Status.StartTime != nil {
@@ -579,37 +659,75 @@ func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, job *
 	}
 }
 
-// e2Outcome captures what we learned about E2 this reconcile cycle:
-// whether a Job is currently running, and the result of the most recent
-// completed Job (if newer than verifiedLastValidationAt).
+// e2Outcome captures what we learned about E2 this reconcile cycle.
 type e2Outcome struct {
-	jobActive       bool
-	wait            *validationWait                   // set while a run is due and has not started
-	completedResult *metav1.Condition                 // nil if no new completed job to process
-	completedAt     *time.Time                        // nil if completedResult is nil
-	latestBackup    *aretev1alpha1.LatestBackupStatus // nil if validator didn't emit JSON or parse failed
+	levelOutcome
+	latestBackup *aretev1alpha1.LatestBackupStatus // nil if validator didn't emit JSON or parse failed
 }
 
-// e3Outcome mirrors e2Outcome for the sampled retrieval level.
-// LatestSampleAt is the controller's running record of "when did the
-// last E3 run finish" — distinct from VerifiedLastValidationAt (E2's
-// scope). Lives in status.verifiedLastSampledRetrievalAt.
-type e3Outcome struct {
-	jobActive       bool
-	wait            *validationWait
-	completedResult *metav1.Condition
-	completedAt     *time.Time
-}
-
-// e4Outcome mirrors e3Outcome for the full retrieval level. The
-// timestamp lives in status.lastFullRetrieval.completedAt — there's no
-// separate verifiedLastFullRetrievalAt because LastFullRetrieval is
-// itself a richer struct that covers the same role.
+// e4Outcome is the same for the full retrieval level. The time of the run
+// lives in status.lastFullRetrieval.completedAt: that struct also records
+// what was measured.
 type e4Outcome struct {
-	jobActive       bool
-	wait            *validationWait
-	completedResult *metav1.Condition
-	stats           *aretev1alpha1.FullRetrievalStatus
+	levelOutcome
+	stats *aretev1alpha1.FullRetrievalStatus
+}
+
+// readJobs learns from a level's Jobs what happened since the last
+// reconcile: whether a run is in progress (and if its validator does not
+// start, why), and the result of a run that finished. ingest reads the
+// output of a Job whose validator gave an answer.
+//
+// It returns the Job whose run was read, nil if there is none.
+func (r *BackupRepositoryReconciler) readJobs(
+	ctx context.Context, br *aretev1alpha1.BackupRepository, l validationLevel, jobs []batchv1.Job,
+	out *levelOutcome, ingest func(job *batchv1.Job) *metav1.Condition,
+) *batchv1.Job {
+	if active := firstActiveJob(jobs); active != nil {
+		out.jobActive = true
+		r.inspectActiveJob(ctx, br, l, active, time.Now(), out)
+	}
+
+	latest := pickLatestCompletedJob(jobs)
+	if latest == nil {
+		return nil
+	}
+	completedAt := jobCompletionTime(latest)
+	if l.lastRun != nil && !completedAt.After(l.lastRun.Time) {
+		return nil // already read
+	}
+
+	result := runSucceeded
+	if !jobSucceeded(latest) {
+		pods, err := r.validatorPods(ctx, latest)
+		if err != nil {
+			// The Job is kept for ten minutes after it finished; ask again soon.
+			logf.FromContext(ctx).Error(err, "read failed validation job")
+			out.recheckAfter = time.Minute
+			return nil
+		}
+		failure := explainFailedJob(latest, newestOf(pods), apimeta.FindStatusCondition(br.Status.Conditions, l.condition))
+		switch {
+		case failure.rejected:
+			result = runRejected
+		case failure.started:
+			result = runIncomplete
+			out.completedResult = r.noAnswerCondition(ctx, br, l, failure.why)
+		default:
+			// Not a run: nothing was validated and nothing was read from the
+			// store. The level stays due, and starts again once this Job is gone.
+			if failure.why.reason != "" && !out.jobActive {
+				out.notRun = r.noAnswerCondition(ctx, br, l, failure.why)
+			}
+			return nil
+		}
+	}
+	if out.completedResult == nil {
+		out.completedResult = ingest(latest)
+	}
+	out.completedAt = &completedAt
+	recordValidationRun(br, l.name, latest, result)
+	return latest
 }
 
 // processE2 inspects existing E2 Jobs for this BR, ingests results from
@@ -623,6 +741,7 @@ func (r *BackupRepositoryReconciler) processE2(
 ) e2Outcome {
 	log := logf.FromContext(ctx)
 	out := e2Outcome{}
+	l := e2Level(br)
 
 	jobs, err := r.listE2Jobs(ctx, br)
 	if err != nil {
@@ -630,33 +749,24 @@ func (r *BackupRepositoryReconciler) processE2(
 		return out
 	}
 
-	if active := firstActiveJob(jobs); active != nil {
-		out.jobActive = true
-	}
-
-	// If a completed Job is newer than what we last recorded, ingest it.
-	if latest := pickLatestCompletedJob(jobs); latest != nil {
-		completedAt := jobCompletionTime(latest)
-		alreadyIngested := br.Status.VerifiedLastValidationAt != nil &&
-			!completedAt.After(br.Status.VerifiedLastValidationAt.Time)
-		if !alreadyIngested {
-			cond, latestBackup := r.ingestE2Result(ctx, br, latest)
-			out.completedResult = cond
-			out.completedAt = &completedAt
-			out.latestBackup = latestBackup
-			recordValidationRun(br, "e2", latest)
-		}
-	}
+	jobs = jobsAtCurrentLocation(br, jobs)
+	r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
+		cond, latestBackup := r.ingestE2Result(ctx, br, job)
+		out.latestBackup = latestBackup
+		return cond
+	})
 
 	// Spawn a new Job if due and none currently running. Both checks use
 	// the newest finished run, including one ingested just above: status is
 	// not patched yet, and checking against it re-ran every validation.
 	lastE2 := latestCompletion(br.Status.VerifiedLastValidationAt, jobs)
 	force = force && !levelVerifiedAfter(lastE2, forceTS)
-	if now := time.Now(); !out.jobActive && (force || shouldSpawnE2(br, lastE2, now)) {
-		since := waitingSince(br, lastE2, br.Spec.MetadataValidationInterval.Duration,
-			aretev1alpha1.ConditionMetadataValid, forceTS, now)
-		out.jobActive, out.wait = r.startValidation(ctx, br, labelLevelE2, since, allowSpawn, func() error {
+	now := time.Now()
+	wanted := force || shouldSpawnE2(br, lastE2, now)
+	out.idle = !wanted && !out.jobActive
+	if wanted && !out.jobActive {
+		since := waitingSince(br, l, lastE2, forceTS, now)
+		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
 			_, err := r.spawnE2Job(ctx, br)
 			return err
 		})
@@ -672,9 +782,10 @@ func (r *BackupRepositoryReconciler) processE2(
 func (r *BackupRepositoryReconciler) processE3(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 	forceTS time.Time, force, allowSpawn bool,
-) e3Outcome {
+) levelOutcome {
 	log := logf.FromContext(ctx)
-	out := e3Outcome{}
+	out := levelOutcome{}
+	l := e3Level(br)
 	if br.Spec.SampledRetrievalInterval == nil {
 		return out
 	}
@@ -685,27 +796,19 @@ func (r *BackupRepositoryReconciler) processE3(
 		return out
 	}
 
-	if active := firstActiveJob(jobs); active != nil {
-		out.jobActive = true
-	}
-
-	if latest := pickLatestCompletedJob(jobs); latest != nil {
-		completedAt := jobCompletionTime(latest)
-		alreadyIngested := br.Status.VerifiedLastSampledRetrievalAt != nil &&
-			!completedAt.After(br.Status.VerifiedLastSampledRetrievalAt.Time)
-		if !alreadyIngested {
-			out.completedResult = r.ingestE3Result(ctx, br, latest)
-			out.completedAt = &completedAt
-			recordValidationRun(br, "e3", latest)
-		}
-	}
+	jobs = jobsAtCurrentLocation(br, jobs)
+	r.readJobs(ctx, br, l, jobs, &out, func(job *batchv1.Job) *metav1.Condition {
+		return r.ingestE3Result(ctx, br, job)
+	})
 
 	lastE3 := latestCompletion(br.Status.VerifiedLastSampledRetrievalAt, jobs)
 	force = force && !levelVerifiedAfter(lastE3, forceTS)
-	if now := time.Now(); !out.jobActive && (force || shouldSpawnE3(br, lastE3, now)) {
-		since := waitingSince(br, lastE3, br.Spec.SampledRetrievalInterval.Duration,
-			aretev1alpha1.ConditionSampledIntegrityValid, forceTS, now)
-		out.jobActive, out.wait = r.startValidation(ctx, br, labelLevelE3, since, allowSpawn, func() error {
+	now := time.Now()
+	wanted := force || shouldSpawnE3(br, lastE3, now)
+	out.idle = !wanted && !out.jobActive
+	if wanted && !out.jobActive {
+		since := waitingSince(br, l, lastE3, forceTS, now)
+		r.startValidation(ctx, br, l, since, allowSpawn, &out, func() error {
 			_, err := r.spawnE3Job(ctx, br, list)
 			return err
 		})
@@ -715,21 +818,20 @@ func (r *BackupRepositoryReconciler) processE3(
 }
 
 // ingestE3Result turns a finished E3 Job into a SampledIntegrityValid
-// condition. Exit 0 → True; otherwise False with the last log line, or what
-// failedRun makes of a run without a verdict.
+// condition. Exit 0 → True; otherwise False with the last log line.
 func (r *BackupRepositoryReconciler) ingestE3Result(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, job *batchv1.Job,
 ) *metav1.Condition {
 	logs := r.readJobOutput(ctx, job)
 	if !jobSucceeded(job) {
-		return r.failedRun(ctx, br, job, aretev1alpha1.ConditionSampledIntegrityValid, condFalse(
+		return condFalse(
 			aretev1alpha1.ReasonSampledIntegrityFailed,
-			fmt.Sprintf("sampled retrieval failed; last log: %s", lastLine(logs)),
-		))
+			fmt.Sprintf("sampled retrieval failed; last log: %s", r.lastLogLine(ctx, br, logs)),
+		)
 	}
 	return condTrue(
 		aretev1alpha1.ReasonProbeSucceeded,
-		fmt.Sprintf("sampled retrieval ok; last log: %s", lastLine(logs)),
+		fmt.Sprintf("sampled retrieval ok; last log: %s", r.lastLogLine(ctx, br, logs)),
 	)
 }
 
@@ -742,6 +844,7 @@ func (r *BackupRepositoryReconciler) processE4(
 ) e4Outcome {
 	log := logf.FromContext(ctx)
 	out := e4Outcome{}
+	l := e4Level(br)
 
 	jobs, err := r.listE4Jobs(ctx, br)
 	if err != nil {
@@ -749,9 +852,7 @@ func (r *BackupRepositoryReconciler) processE4(
 		return out
 	}
 
-	if active := firstActiveJob(jobs); active != nil {
-		out.jobActive = true
-	}
+	jobs = jobsAtCurrentLocation(br, jobs)
 
 	// Ingest any completed Job result unconditionally — even if neither
 	// schedule nor force is active right now, a Job that completed under
@@ -759,59 +860,41 @@ func (r *BackupRepositoryReconciler) processE4(
 	// recorded. Without this, a completed E4 from a force trigger that
 	// got its annotation pruned by Flux SSA between spawn and ingest
 	// would never make it into status.lastFullRetrieval.
-	if latest := pickLatestCompletedJob(jobs); latest != nil {
-		completedAt := jobCompletionTime(latest)
-		alreadyIngested := br.Status.LastFullRetrieval != nil &&
-			!completedAt.After(br.Status.LastFullRetrieval.CompletedAt.Time)
-		if !alreadyIngested {
-			cond, stats := r.ingestE4Result(ctx, br, latest)
-			out.completedResult = cond
-			if stats == nil {
-				// The Job ended without a STATS line: killed at its deadline,
-				// evicted, or it crashed. Record that a run finished anyway.
-				// Without this the same Job would be read again on every
-				// reconcile, a scheduled E4 would restart at once, and a
-				// failed on-demand E4 would vanish from status.
-				stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(latest)}
-			}
-			stats.CompletedAt = metav1.NewTime(completedAt)
-			out.stats = stats
-			recordValidationRun(br, "e4", latest)
+	finished := r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
+		cond, stats := r.ingestE4Result(ctx, br, job)
+		out.stats = stats
+		return cond
+	})
+	if finished != nil {
+		if out.stats == nil {
+			// The Job ended without a STATS line: killed at its deadline,
+			// evicted, or it crashed. Record that a run finished anyway.
+			// Without this the same Job would be read again on every
+			// reconcile, a scheduled E4 would restart at once, and a
+			// failed on-demand E4 would vanish from status.
+			out.stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(finished)}
 		}
+		out.stats.CompletedAt = metav1.NewTime(*out.completedAt)
 	}
 
 	// Spawn gate: only spawn a new Job when E4 is enabled — either via
 	// schedule (interval set) or via active force annotation.
 	if br.Spec.FullRetrievalInterval == nil && !forceNeeded {
+		out.idle = !out.jobActive
 		return out
 	}
 
 	now := time.Now()
-	lastE4 := latestCompletion(lastFullRetrievalAt(br), jobs)
+	lastE4 := latestCompletion(l.lastRun, jobs)
 	scheduledDue := shouldSpawnE4(br, lastE4, now)
-	if !out.jobActive && (scheduledDue || forceNeeded) {
+	wanted := scheduledDue || forceNeeded
+	out.idle = !wanted && !out.jobActive
+	if wanted && !out.jobActive {
 		since, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
 		if scheduledDue {
-			since = waitingSince(br, lastE4, br.Spec.FullRetrievalInterval.Duration,
-				aretev1alpha1.ConditionFullRetrievalCompleted, since, now)
+			since = waitingSince(br, l, lastE4, since, now)
 		}
-		// Spawn-time spec validation. SC + PVCSize aren't required by the
-		// CRD (they're +optional) because they're only meaningful when E4
-		// actually runs. Refuse loudly here if E4 was requested but the
-		// destination is unspecified — preserves the strict contract; the
-		// annotation stays in place and will retry next reconcile once
-		// the operator fixes the spec.
-		if br.Spec.FullRetrievalStorageClass == nil || br.Spec.FullRetrievalPVCSize == nil {
-			log.Error(nil, "E4 requested but spec is incomplete",
-				"forceNeeded", forceNeeded,
-				"scheduledDue", scheduledDue,
-				"missingStorageClass", br.Spec.FullRetrievalStorageClass == nil,
-				"missingPVCSize", br.Spec.FullRetrievalPVCSize == nil)
-			out.wait = &validationWait{since: since, reason: waitStartFailed,
-				detail: "spec.fullRetrievalStorageClass and spec.fullRetrievalPVCSize are required for a full retrieval"}
-			return out
-		}
-		out.jobActive, out.wait = r.startValidation(ctx, br, labelLevelE4, since, allowSpawn, func() error {
+		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
 			_, err := r.spawnE4Job(ctx, br, forceNeeded)
 			return err
 		})
@@ -860,14 +943,14 @@ func (r *BackupRepositoryReconciler) ingestE4Result(
 		stats.TriggerSource = e4TriggerSource(job)
 	}
 	if !jobSucceeded(job) {
-		return r.failedRun(ctx, br, job, aretev1alpha1.ConditionFullRetrievalCompleted, condFalse(
+		return condFalse(
 			aretev1alpha1.ReasonFullRetrievalFailed,
-			fmt.Sprintf("full retrieval failed; last log: %s", lastLine(logs)),
-		)), stats
+			fmt.Sprintf("full retrieval failed; last log: %s", r.lastLogLine(ctx, br, logs)),
+		), stats
 	}
 	return condTrue(
 		aretev1alpha1.ReasonProbeSucceeded,
-		fmt.Sprintf("full retrieval ok; last log: %s", lastLine(logs)),
+		fmt.Sprintf("full retrieval ok; last log: %s", r.lastLogLine(ctx, br, logs)),
 	), stats
 }
 
@@ -880,15 +963,15 @@ func (r *BackupRepositoryReconciler) ingestE2Result(
 ) (*metav1.Condition, *aretev1alpha1.LatestBackupStatus) {
 	logs := r.readJobOutput(ctx, job)
 	if !jobSucceeded(job) {
-		return r.failedRun(ctx, br, job, aretev1alpha1.ConditionMetadataValid, condFalse(
+		return condFalse(
 			aretev1alpha1.ReasonMetadataValidationFailed,
-			fmt.Sprintf("validator failed; last log: %s", lastLine(logs)),
-		)), nil
+			fmt.Sprintf("validator failed; last log: %s", r.lastLogLine(ctx, br, logs)),
+		), nil
 	}
 	latestBackup := parseE2Output(br.Spec.Format, logs)
 	return condTrue(
 		aretev1alpha1.ReasonProbeSucceeded,
-		fmt.Sprintf("validator exit 0; last log: %s", lastLine(logs)),
+		fmt.Sprintf("validator exit 0; last log: %s", r.lastLogLine(ctx, br, logs)),
 	), latestBackup
 }
 
@@ -899,10 +982,7 @@ func lastLine(s string) string {
 	for _, line := range slices.Backward(lines) {
 		l := strings.TrimSpace(line)
 		if l != "" {
-			if len(l) > 200 {
-				return l[:200] + "..."
-			}
-			return l
+			return shorten(l, 200)
 		}
 	}
 	return "(no output)"
@@ -957,37 +1037,34 @@ func secretKeyFor(canonical string, mapping map[string]string) string {
 // so we can't reach S3 at all). Sets Reachable=False with a clear reason
 // but preserves prior E2/E3/E4 conditions: a credential gap is an
 // observability problem, not evidence that the data on the other side
-// has rotted. When credentials return and validation runs, those
-// preserved conditions get refreshed through the normal path.
+// has rotted. They still expire like any other result (see settleLevel).
+// When credentials return and validation runs, those preserved conditions
+// get refreshed through the normal path.
 func (r *BackupRepositoryReconciler) recordCredentialsFailure(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, credErr error,
+	ctx context.Context, before, br *aretev1alpha1.BackupRepository, credErr error,
 ) (ctrl.Result, error) {
-	patch := client.MergeFrom(br.DeepCopy())
 	now := metav1.Now()
-	br.Status.ObservedInventory = currentInventory(br)
 	br.Status.LastProbedAt = &now
-	br.Status.ObservedGeneration = br.Generation
-	br.Status.ObservedLocation = repositoryLocation(br.Spec)
+	waits := waitsForCredentials(br, now.Time, credErr)
 
 	r.applyConditions(br, conditionInputs{
 		reachable:              condFalse(aretev1alpha1.ReasonCredentialsUnavailable, credErr.Error()),
-		metadataValid:          preservedCondition(br, aretev1alpha1.ConditionMetadataValid),
-		sampledIntegrityValid:  preservedCondition(br, aretev1alpha1.ConditionSampledIntegrityValid),
-		fullRetrievalCompleted: preservedCondition(br, aretev1alpha1.ConditionFullRetrievalCompleted),
+		metadataValid:          settleLevel(br, e2Level(br), levelOutcome{wait: waits[labelLevelE2]}, now.Time),
+		sampledIntegrityValid:  settleLevel(br, e3Level(br), levelOutcome{wait: waits[labelLevelE3]}, now.Time),
+		fullRetrievalCompleted: settleLevel(br, e4Level(br), levelOutcome{wait: waits[labelLevelE4]}, now.Time),
 	})
 
-	publishWaits(br, waitsForCredentials(br, now.Time, credErr))
-
-	if err := r.Status().Patch(ctx, br, patch); err != nil {
+	if err := r.writeStatus(ctx, before, br, nil); err != nil {
 		return ctrl.Result{}, err
 	}
+	publishWaits(br, waits)
 	return ctrl.Result{RequeueAfter: br.Spec.ProbeInterval.Duration}, nil
 }
 
 // preservedCondition returns a copy of the named condition if it
 // represents real (i.e., not LayerTwoNotYetAvailable) state, else nil.
-// Used by recordCredentialsFailure to keep E2/E3/E4 visible across an
-// observability gap rather than blanking them to Unknown.
+// Used to keep E2/E3/E4 visible between runs and across an observability
+// gap rather than blanking them to Unknown.
 func preservedCondition(br *aretev1alpha1.BackupRepository, conditionType string) *metav1.Condition {
 	existing := apimeta.FindStatusCondition(br.Status.Conditions, conditionType)
 	if existing == nil || existing.Reason == aretev1alpha1.ReasonLayerTwoNotYetAvailable {
@@ -1001,20 +1078,16 @@ func preservedCondition(br *aretev1alpha1.BackupRepository, conditionType string
 // fields from the probe + e2 + e3 + e4 outcomes, then patches the
 // BackupRepository. honoredForceAt / honoredForceE4At, when non-nil,
 // are the parsed annotation values that this cycle just honored —
-// recorded in status so the same annotation value won't loop. Must
-// be applied after the MergeFrom snapshot below.
+// recorded in status so the same annotation value won't loop.
 func (r *BackupRepositoryReconciler) applyStatus(
-	ctx context.Context, br *aretev1alpha1.BackupRepository,
-	p probeResult, e2 e2Outcome, e3 e3Outcome, e4 e4Outcome,
+	ctx context.Context, before, br *aretev1alpha1.BackupRepository,
+	p probeResult, e2 e2Outcome, e3 levelOutcome, e4 e4Outcome,
 	honoredForceAt *metav1.Time,
 	honoredForceE4At *metav1.Time,
 ) error {
-	patch := client.MergeFrom(br.DeepCopy())
 	now := metav1.Now()
 
 	br.Status.LastProbedAt = &now
-	br.Status.ObservedGeneration = br.Generation
-	br.Status.ObservedLocation = repositoryLocation(br.Spec)
 	if honoredForceAt != nil {
 		br.Status.LastForceRevalidatedAt = honoredForceAt
 	}
@@ -1023,77 +1096,36 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	}
 	applyProbeToStatus(&br.Status, p)
 
-	// Ingest any newly-completed E2 result into status.
-	var metadataValid *metav1.Condition
-	if e2.completedResult != nil {
-		metadataValid = e2.completedResult
-		t := metav1.NewTime(*e2.completedAt)
-		br.Status.VerifiedLastValidationAt = &t
-		// E2-owned formats (restic) overwrite claimedLatestBackup from
-		// the validator output. E1-owned formats (wal-g) leave E2's nil
-		// alone — the E1 write above already set the field.
-		if e2.latestBackup != nil {
-			br.Status.ClaimedLatestBackup = e2.latestBackup
-		}
-	} else if br.Status.VerifiedLastValidationAt != nil {
-		// No new result this cycle — preserve previous condition.
-		if existing := apimeta.FindStatusCondition(br.Status.Conditions,
-			aretev1alpha1.ConditionMetadataValid); existing != nil &&
-			existing.Reason != aretev1alpha1.ReasonLayerTwoNotYetAvailable {
-			c := *existing
-			metadataValid = &c
-		} else {
-			// Previous validation context is no longer authoritative:
-			// the existing condition is missing or already shows
-			// LayerTwoNotYetAvailable (e.g., reset by an unreachable
-			// cycle when the credentials Secret briefly disappeared).
-			// Clear the timestamp so shouldSpawnE2 fires on the next
-			// reconcile instead of trusting stale freshness.
-			br.Status.VerifiedLastValidationAt = nil
-		}
+	st := &br.Status
+	// E2-owned formats (restic) overwrite claimedLatestBackup from the
+	// validator output. E1-owned formats (wal-g) leave E2's nil alone: the
+	// E1 write above already set the field.
+	if e2.latestBackup != nil {
+		st.ClaimedLatestBackup = e2.latestBackup
 	}
-
-	// Ingest E3 result.
-	var sampledIntegrityValid *metav1.Condition
-	if e3.completedResult != nil {
-		sampledIntegrityValid = e3.completedResult
-		t := metav1.NewTime(*e3.completedAt)
-		br.Status.VerifiedLastSampledRetrievalAt = &t
-	} else if br.Status.VerifiedLastSampledRetrievalAt != nil {
-		if existing := apimeta.FindStatusCondition(br.Status.Conditions,
-			aretev1alpha1.ConditionSampledIntegrityValid); existing != nil &&
-			existing.Reason != aretev1alpha1.ReasonLayerTwoNotYetAvailable {
-			c := *existing
-			sampledIntegrityValid = &c
-		} else {
-			// Mirror E2's logic: condition has been reset to
-			// LayerTwoNotYetAvailable so the previous timestamp is
-			// no longer meaningful — clear it to force a fresh E3
-			// run on the next reconcile.
-			br.Status.VerifiedLastSampledRetrievalAt = nil
-		}
+	recordRun(&st.VerifiedLastValidationAt, &st.VerifiedLastSuccessfulValidationAt, e2.levelOutcome)
+	recordRun(&st.VerifiedLastSampledRetrievalAt, &st.VerifiedLastSuccessfulSampledRetrievalAt, e3)
+	// LastFullRetrieval is the timing source-of-truth for E4.
+	if e4.stats != nil {
+		st.LastFullRetrieval = e4.stats
 	}
+	recordSuccess(&st.VerifiedLastSuccessfulFullRetrievalAt, e4.levelOutcome)
 
-	// Ingest E4 result. LastFullRetrieval is the timing source-of-truth.
-	var fullRetrievalCompleted *metav1.Condition
-	if e4.completedResult != nil {
-		fullRetrievalCompleted = e4.completedResult
-		if e4.stats != nil {
-			br.Status.LastFullRetrieval = e4.stats
-		}
-	} else if br.Status.LastFullRetrieval != nil {
-		if existing := apimeta.FindStatusCondition(br.Status.Conditions,
-			aretev1alpha1.ConditionFullRetrievalCompleted); existing != nil &&
-			existing.Reason != aretev1alpha1.ReasonLayerTwoNotYetAvailable {
-			c := *existing
-			fullRetrievalCompleted = &c
-		} else {
-			// Mirror E2/E3: existing condition is no longer
-			// authoritative, so the LastFullRetrieval struct (which
-			// shouldSpawnE4 uses as its time anchor via CompletedAt)
-			// is cleared to force a fresh run on next reconcile.
-			br.Status.LastFullRetrieval = nil
-		}
+	metadataValid := settleLevel(br, e2Level(br), e2.levelOutcome, now.Time)
+	sampledIntegrityValid := settleLevel(br, e3Level(br), e3, now.Time)
+	fullRetrievalCompleted := settleLevel(br, e4Level(br), e4.levelOutcome, now.Time)
+
+	// Without a condition the recorded time of a run is not authoritative (the
+	// condition is missing or was reset). Clear it, so the level counts as due
+	// and runs again instead of trusting stale freshness.
+	if metadataValid == nil {
+		st.VerifiedLastValidationAt = nil
+	}
+	if sampledIntegrityValid == nil {
+		st.VerifiedLastSampledRetrievalAt = nil
+	}
+	if fullRetrievalCompleted == nil {
+		st.LastFullRetrieval = nil
 	}
 
 	r.applyConditions(br, conditionInputs{
@@ -1112,7 +1144,16 @@ func (r *BackupRepositoryReconciler) applyStatus(
 		e4Wait:                 e4.wait,
 	})
 
-	return r.Status().Patch(ctx, br, patch)
+	var rejected []validationLevel
+	for _, l := range []struct {
+		level validationLevel
+		out   levelOutcome
+	}{{e2Level(br), e2.levelOutcome}, {e3Level(br), e3}, {e4Level(br), e4.levelOutcome}} {
+		if c := l.out.completedResult; c != nil && c.Status == metav1.ConditionFalse {
+			rejected = append(rejected, l.level)
+		}
+	}
+	return r.writeStatus(ctx, before, br, rejected)
 }
 
 // conditionInputs lets applyConditions decide which optional E1 sub-
@@ -1122,9 +1163,8 @@ type conditionInputs struct {
 	reachable           *metav1.Condition
 	bucketSecurityValid *metav1.Condition
 	backupCurrent       *metav1.Condition
-	// metadataValid is the result of the most recent completed E2 Job.
-	// nil means no completed E2 has been ingested yet (first cycle, or
-	// the controller just started before any Job finished).
+	// metadataValid is the settled condition of E2 (see settleLevel). nil
+	// means there has been neither a result nor a failed attempt yet.
 	metadataValid *metav1.Condition
 	// e2JobActive is true if an E2 Job is currently running. Used to
 	// pick the right Unknown reason for MetadataValid in the no-result
@@ -1134,8 +1174,8 @@ type conditionInputs struct {
 	// the Unknown in the no-result case. Same for e3Wait and e4Wait.
 	e2Wait *validationWait
 	// sampledIntegrityValid: same shape as metadataValid but for E3.
-	// nil means no completed E3 has been ingested yet — combined with
-	// "is E3 enabled at all" decides whether to emit the condition.
+	// Combined with "is E3 enabled at all" decides whether to emit the
+	// condition.
 	sampledIntegrityValid *metav1.Condition
 	e3JobActive           bool
 	e3Wait                *validationWait
@@ -1218,12 +1258,13 @@ func (r *BackupRepositoryReconciler) applyConditions(
 	}
 	// FullRetrievalCompleted (E4): emit whenever E4 is meaningful for
 	// this BR — i.e., scheduled (interval set), in-flight, or there's
-	// a prior result to report. The annotation-only path (no interval)
-	// must still surface a condition once E4 has run at least once;
-	// otherwise the operator forces an E4, gets a status.lastFullRetrieval
-	// payload, but sees no condition in `kubectl get br` (silent success).
+	// a prior result or failed attempt to report. The annotation-only path
+	// (no interval) must still surface a condition once E4 has run at least
+	// once; otherwise the operator forces an E4, gets a
+	// status.lastFullRetrieval payload, but sees no condition in
+	// `kubectl get br` (silent success).
 	e4Meaningful := br.Spec.FullRetrievalInterval != nil ||
-		br.Status.LastFullRetrieval != nil ||
+		in.fullRetrievalCompleted != nil ||
 		in.e4JobActive
 	if e4Meaningful {
 		switch {
@@ -1234,16 +1275,9 @@ func (r *BackupRepositoryReconciler) applyConditions(
 				aretev1alpha1.ReasonLayerTwoNotYetAvailable,
 				"E4 full retrieval Job in flight; result will land on next reconcile"))
 		default:
-			// Have a prior LastFullRetrieval but no new completedResult this
-			// cycle — preserve the existing condition rather than blanking.
-			if existing := apimeta.FindStatusCondition(br.Status.Conditions,
-				aretev1alpha1.ConditionFullRetrievalCompleted); existing != nil {
-				setCondition(cs, aretev1alpha1.ConditionFullRetrievalCompleted, existing)
-			} else {
-				setCondition(cs, aretev1alpha1.ConditionFullRetrievalCompleted, condUnknown(
-					aretev1alpha1.ReasonLayerTwoNotYetAvailable,
-					"no E4 full retrieval has completed yet"+in.e4Wait.note()))
-			}
+			setCondition(cs, aretev1alpha1.ConditionFullRetrievalCompleted, condUnknown(
+				aretev1alpha1.ReasonLayerTwoNotYetAvailable,
+				"no E4 full retrieval has completed yet"+in.e4Wait.note()))
 		}
 	} else {
 		removeCondition(cs, aretev1alpha1.ConditionFullRetrievalCompleted)
@@ -1428,12 +1462,13 @@ func removeCondition(cs *[]metav1.Condition, condType string) {
 // rollupAND computes the AND of the given condition types, skipping any
 // that are absent from the set. Result:
 //   - False if any present condition is False
-//   - Unknown if any present condition is Unknown (and none is False)
+//   - Unknown if any present condition is Unknown (and none is False), with
+//     the reason and message of the first one
 //   - True if all present conditions are True
 //   - Unknown if no condition of any of the requested types is present
 func rollupAND(cs []metav1.Condition, condTypes ...string) metav1.Condition {
 	var anyFalse, anyUnknown, anyTrue bool
-	var falseMsg, unknownMsg string
+	var falseMsg, unknownMsg, unknownReason string
 	for _, t := range condTypes {
 		c := apimeta.FindStatusCondition(cs, t)
 		if c == nil {
@@ -1449,6 +1484,7 @@ func rollupAND(cs []metav1.Condition, condTypes ...string) metav1.Condition {
 			anyUnknown = true
 			if unknownMsg == "" {
 				unknownMsg = fmt.Sprintf("%s: %s", t, c.Message)
+				unknownReason = c.Reason
 			}
 		case metav1.ConditionTrue:
 			anyTrue = true
@@ -1464,7 +1500,7 @@ func rollupAND(cs []metav1.Condition, condTypes ...string) metav1.Condition {
 	case anyUnknown:
 		return metav1.Condition{
 			Status:  metav1.ConditionUnknown,
-			Reason:  aretev1alpha1.ReasonLayerTwoNotYetAvailable,
+			Reason:  unknownReason,
 			Message: unknownMsg,
 		}
 	case anyTrue:

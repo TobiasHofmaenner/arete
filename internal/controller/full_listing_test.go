@@ -181,44 +181,6 @@ func TestInventoryDue(t *testing.T) {
 	}
 }
 
-func TestCurrentInventory(t *testing.T) {
-	const here = "restic:https://s3.example.com/backups/tenant/data" // jobTestRepository's location
-	cases := []struct {
-		name     string
-		location string
-		change   func(br *aretev1alpha1.BackupRepository)
-		want     bool
-	}{
-		{"same location", here, func(*aretev1alpha1.BackupRepository) {}, true},
-		{"unrelated spec change", here, func(br *aretev1alpha1.BackupRepository) {
-			br.Generation++
-			br.Spec.MaxBackupLag.Duration = time.Hour
-			br.Spec.S3.CredentialsSecret.Name = "rotated"
-		}, true},
-		{"other endpoint", here, func(br *aretev1alpha1.BackupRepository) {
-			br.Spec.S3.Endpoint = "https://s3.example.org"
-		}, false},
-		{"other bucket", here, func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Bucket = "backups-2" }, false},
-		{"other prefix", here, func(br *aretev1alpha1.BackupRepository) { br.Spec.S3.Prefix = "tenant/data-2" }, false},
-		{"recorded without a location, spec unchanged", "", func(*aretev1alpha1.BackupRepository) {}, true},
-		{"recorded without a location, spec changed", "", func(br *aretev1alpha1.BackupRepository) {
-			br.Generation++
-		}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			br := jobTestRepository()
-			br.Generation, br.Status.ObservedGeneration = 3, 3
-			br.Status.ObservedLocation = tc.location
-			br.Status.ObservedInventory = &aretev1alpha1.InventoryStatus{ObjectCount: 5}
-			tc.change(br)
-			if got := currentInventory(br) != nil; got != tc.want {
-				t.Errorf("usable = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 // ----- the walk -----
 
 func TestWalkRepository_Inventory(t *testing.T) {
@@ -499,7 +461,7 @@ func TestReconcile_WaitsForItsTurnWithoutBlocking(t *testing.T) {
 	}
 }
 
-func TestReconcile_ChangedLocation(t *testing.T) {
+func TestReconcile_ChangedLocationDropsTheInventory(t *testing.T) {
 	f := newFakeS3(t)
 	f.put("tenant/moved/snapshots/aaa", "x", time.Now())
 	f.put("tenant/moved-new/config", "x", time.Now())

@@ -65,6 +65,13 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+.PHONY: test-alerts
+test-alerts: promtool ## Unit-test the Helm chart's alerting rules (needs helm).
+	"$(HELM)" template arete dist/chart -s templates/prometheus/rules.yaml \
+		--set prometheus.enable=true --set prometheus.rules.enable=true \
+		| sed -n '/^spec:$$/,$$ s/^  //p' > "$(LOCALBIN)/alerts.yaml"
+	"$(PROMTOOL)" test rules test/alerts/rules_test.yaml
+
 KIND_CLUSTER ?= arete-test-e2e
 # Node image of the test cluster, for example kindest/node:v1.35.8. Empty means
 # the default of the kind release, which is the newest Kubernetes it supports.
@@ -207,6 +214,7 @@ CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 ACTIONLINT ?= $(LOCALBIN)/actionlint
 KUBECONFORM ?= $(LOCALBIN)/kubeconform
+PROMTOOL ?= $(LOCALBIN)/promtool
 # The file name carries the version, so a new version is built once and an
 # existing build is reused.
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-custom-$(GOLANGCI_LINT_VERSION)
@@ -237,6 +245,8 @@ KIND_VERSION ?= v0.33.0
 ACTIONLINT_VERSION ?= v1.7.12
 # renovate: datasource=go depName=github.com/yannh/kubeconform
 KUBECONFORM_VERSION ?= v0.8.0
+# renovate: datasource=go depName=github.com/prometheus/prometheus
+PROMTOOL_VERSION ?= v0.317.0
 # Schema repositories for kubeconform. They publish no releases.
 K8S_SCHEMAS_COMMIT = d1c4696e4196b30341bd6831f1eaead0585ce936
 CRD_SCHEMAS_COMMIT = 949aa8790a8382b195262b7b0655f7c91989fb62
@@ -284,6 +294,11 @@ $(ACTIONLINT): $(LOCALBIN)
 kubeconform: $(KUBECONFORM) ## Download kubeconform locally if necessary.
 $(KUBECONFORM): $(LOCALBIN)
 	$(call go-install-tool,$(KUBECONFORM),github.com/yannh/kubeconform/cmd/kubeconform,$(KUBECONFORM_VERSION))
+
+.PHONY: promtool
+promtool: $(PROMTOOL) ## Download promtool locally if necessary.
+$(PROMTOOL): $(LOCALBIN)
+	$(call go-install-tool,$(PROMTOOL),github.com/prometheus/prometheus/cmd/promtool,$(PROMTOOL_VERSION))
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary

@@ -251,6 +251,7 @@ func main() {
 		MaxConcurrentValidations: maxConcurrentValidations,
 		JobResources:             jobResources,
 		PodLogs:                  podLogs,
+		Recorder:                 mgr.GetEventRecorder("arete"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "BackupRepository")
 		os.Exit(1)

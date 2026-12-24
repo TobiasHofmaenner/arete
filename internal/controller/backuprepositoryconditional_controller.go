@@ -129,9 +129,12 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	// up. Hold the line on the prior decision until the BR reports a
 	// definitive state (True or False) again.
 	//
-	// Bounded because BR's own controller flips Reachable=False after
-	// `credentialsTransientTolerance` (60s); after that the rollup is
-	// definitive False and we fall through to the normal degraded path.
+	// For missing credentials this is bounded: BR's own controller flips
+	// Reachable=False after `credentialsTransientTolerance` (60s); after that
+	// the rollup is definitive False and we fall through to the normal
+	// degraded path. A validation result that expired or cannot be renewed
+	// keeps Healthy Unknown, and the prior decision, until arete has an
+	// answer again.
 	if state == brStateDegraded && isHealthyUnknown(&br) && brc.Status.Decided != "" {
 		log.Info("BR.Healthy=Unknown; preserving last decision through transient gap",
 			"decided", brc.Status.Decided,
@@ -143,6 +146,20 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 				brc.Status.Decided))
 		return ctrl.Result{RequeueAfter: transientObservabilityRequeue},
 			r.Status().Patch(ctx, &brc, patch)
+	}
+
+	// Without a prior decision there is nothing to hold on to, but a result
+	// that merely lapsed (too old, not renewable right now, or from another
+	// location) is no reason to pick whenDegraded either: arete revalidates
+	// such a repository on its own, and an irreversible choice between
+	// restoring and initialising must not depend on that timing. Wait; the
+	// BackupRepository watch brings the next state here.
+	if state == brStateDegraded && isHealthyUnknown(&br) && provenResultLapsed(&br) {
+		r.setBRConditionalCondition(&brc,
+			aretev1alpha1.BRConditionalDecided, metav1.ConditionFalse,
+			aretev1alpha1.BRConditionalReasonRepositoryUnproven,
+			"waiting for a current validation result before the first decision")
+		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 	}
 
 	variant, slot := pickVariant(brc.Spec, state)
