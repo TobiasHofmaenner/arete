@@ -283,8 +283,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     services:
-      # helm can only push a chart together with its version tag. It pushes to
-      # this registry on the runner, and the result is copied by digest.
+      # For hack/push-chart.sh.
       registry:
         image: registry:3.1.4@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
         ports:
@@ -341,10 +340,7 @@ jobs:
         id: push
         if: steps.published.outputs.digest == ''
         run: |
-          helm push --plain-http "${RUNNER_TEMP}/arete-${VERSION}.tgz" oci://localhost:5000 2>&1 | tee "${RUNNER_TEMP}/push.log"
-          digest=$(grep -oE 'sha256:[0-9a-f]{64}' "${RUNNER_TEMP}/push.log" | head -n 1)
-          skopeo copy --preserve-digests --src-tls-verify=false \
-            "docker://localhost:5000/arete@${digest}" "docker://${REPOSITORY}@${digest}"
+          digest=$(hack/push-chart.sh "${RUNNER_TEMP}/arete-${VERSION}.tgz" "${REPOSITORY}")
           echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
 
       - name: Sign the chart
