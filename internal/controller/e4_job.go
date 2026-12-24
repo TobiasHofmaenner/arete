@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -46,38 +44,41 @@ const labelTriggerSource = "arete.arete.io/trigger-source"
 
 // e4ActiveDeadline caps a single E4 Job at 1 hour. A full restic check
 // --read-data over a multi-GB repo or wal-g backup-fetch of a hot DB
-// can take much longer than E2/E3's 10-minute window.
+// can take much longer than E2 and E3 (jobActiveDeadline).
 const e4ActiveDeadline = 1 * time.Hour
 
-// shouldSpawnE4 returns true when E4 is enabled (fullRetrievalInterval
-// non-nil) AND the cycle has elapsed since the last completed E4 run.
-func shouldSpawnE4(br *aretev1alpha1.BackupRepository, lastE4 *metav1.Time, now time.Time) bool {
-	if br.Spec.FullRetrievalInterval == nil {
-		return false
-	}
-	if lastE4 == nil {
-		return true
-	}
-	return now.Sub(lastE4.Time) >= br.Spec.FullRetrievalInterval.Duration
-}
-
-// listE4Jobs returns all E4 Jobs for the BackupRepository.
+// listE4Jobs returns the E4 Jobs that validate the repository br points at now.
 func (r *BackupRepositoryReconciler) listE4Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
-	return r.listValidationJobs(ctx, br, labelLevelE4)
+	jobs, err := r.listValidationJobs(ctx, r.Client, br, labelLevelE4)
+	jobs = jobsAtCurrentLocation(br, jobs)
+	if err != nil || len(jobs) > 0 || br.Status.FullRetrievalStartedAt == nil {
+		return jobs, err
+	}
+	// There should be one. Ask the API server before it counts as lost: a Job
+	// created a moment ago may not have reached the cache.
+	jobs, err = r.listValidationJobs(ctx, r.liveReader(), br, labelLevelE4)
+	return jobsAtCurrentLocation(br, jobs), err
 }
 
-// e4JobName produces a deterministic name unique per (BR, time-bucket).
-func e4JobName(br *aretev1alpha1.BackupRepository) string {
-	now := time.Now().UTC().Format("20060102-1504")
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s-e4-%d-%s", br.Name, br.Generation, now))
-	short := hex.EncodeToString(hash[:4])
-	base := fmt.Sprintf("arete-e4-%s", br.Name)
-	if len(base) > 40 {
-		base = base[:40]
+// lostFullRetrieval returns the outcome of a full retrieval whose Job is gone
+// and whose result was never read, because arete did not run during the ten
+// minutes Kubernetes keeps a finished Job, or somebody deleted the Job.
+//
+// Nothing repeats an E4 without an interval, so a rejection would vanish
+// without a trace. E2 and E3 need no such record: they stay due and run again.
+func lostFullRetrieval(br *aretev1alpha1.BackupRepository, l validationLevel, startedAt metav1.Time) e4Outcome {
+	trigger := aretev1alpha1.TriggerSourceScheduled
+	if br.Spec.FullRetrievalInterval == nil {
+		trigger = aretev1alpha1.TriggerSourceManual
 	}
-	return fmt.Sprintf("%s-%s", base, short)
+	out := e4Outcome{stats: &aretev1alpha1.FullRetrievalStatus{CompletedAt: startedAt, TriggerSource: trigger}}
+	out.completedAt = &startedAt.Time
+	out.completedResult = condUnknown(aretev1alpha1.ReasonValidationResultLost, fmt.Sprintf(
+		"the full retrieval started at %s has no Job any more and arete had not read its result, "+
+			"which may have been a rejection; %s", stamp(startedAt.Time), l.proven()))
+	return out
 }
 
 // e4WorkVolumeName names the volume a full retrieval writes to.
@@ -176,7 +177,6 @@ func (r *BackupRepositoryReconciler) spawnE4Job(
 	}
 	job, err := r.newValidationJob(br, validatorRun{
 		level:    labelLevelE4,
-		jobName:  e4JobName(br),
 		command:  cmd,
 		args:     args,
 		env:      env,
@@ -216,13 +216,26 @@ func (r *BackupRepositoryReconciler) e4CommandArgsEnv(
 // e4WorkDir is where the E4 Job's work volume is mounted.
 const e4WorkDir = "/work"
 
+// e4VolumeFull is the exit code of an E4 script whose tool failed while the
+// work volume was full. Neither tool has an exit code of its own for that, and
+// neither uses this one. It is the number of the error ENOSPC.
+const e4VolumeFull = 28
+
+// e4CheckVolume replaces the exit code in $RC when the tool failed and said in
+// its output ($L) that the volume was full. How much is free afterwards does not
+// show it: both tools delete a file that they could not write to the end, and
+// for wal-g that can be a gigabyte.
+var e4CheckVolume = "if [ $RC -ne 0 ] && grep -q -e 'no space left on device' -e 'disk quota exceeded' \"$L\"; " +
+	"then RC=" + strconv.Itoa(e4VolumeFull) + "; fi; "
+
 // e4Script returns the shell script an E4 Job runs. workDir is a parameter
 // so tests can run the script outside a pod.
 //
 // The script's exit status must be the validator's. The tool's output goes
 // to a file and is tailed afterwards: piping it into tail made $? the exit
 // status of tail, which is always 0, so a failed retrieval was reported as
-// a successful one.
+// a successful one. The file is not on the work volume, because it could not
+// be written either when that is full.
 func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error) {
 	switch format {
 	case aretev1alpha1.BackupFormatWalg:
@@ -230,13 +243,20 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// extracted directory (decompressed PG data dir). Throughput
 		// includes the PVC write, which is what the user actually pays
 		// for in a real restore — that's the number worth trending.
+		//
+		// WALG_DOWNLOAD_FILE_RETRIES: wal-g downloads a file it could not
+		// extract again and again, with pauses of up to five minutes. With its
+		// default of 15 a damaged file outlasts the deadline of the Job, which
+		// would hide the rejection. With 2 it gives up about seven minutes
+		// after the first attempt, which still covers a short outage.
 		return "set -e; " +
-			"W='" + workDir + "'; " +
+			"W='" + workDir + "'; L=$(mktemp); " +
 			"rm -rf \"$W/extract\" \"$W/.wal-g\"; " +
 			"mkdir -p \"$W/extract\"; " +
 			"START=$(date +%s); " +
-			"RC=0; wal-g backup-fetch \"$W/extract\" LATEST >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
-			"tail -10 \"$W/arete-e4.log\"; " +
+			"RC=0; WALG_DOWNLOAD_FILE_RETRIES=2 wal-g backup-fetch \"$W/extract\" LATEST >\"$L\" 2>&1 || RC=$?; " +
+			e4CheckVolume +
+			"tail -10 \"$L\"; " +
 			"END=$(date +%s); " +
 			"DURATION=$((END - START)); " +
 			"[ $DURATION -lt 1 ] && DURATION=1; " +
@@ -266,14 +286,15 @@ func e4Script(format aretev1alpha1.BackupFormat, workDir string) (string, error)
 		// out a VolSync mover holding the lock. See jobActiveDeadline
 		// for the wall-clock upper bound.
 		return "set -e; " +
-			"W='" + workDir + "'; " +
+			"W='" + workDir + "'; L=$(mktemp); " +
 			"rm -rf \"$W/cache\"; " +
 			"mkdir -p \"$W/cache\"; " +
 			"export RESTIC_CACHE_DIR=\"$W/cache\"; " +
 			"RX_BEFORE=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +
 			"START=$(date +%s); " +
-			"RC=0; restic --retry-lock 15m check --read-data >\"$W/arete-e4.log\" 2>&1 || RC=$?; " +
-			"tail -10 \"$W/arete-e4.log\"; " +
+			"RC=0; restic --retry-lock 15m check --read-data >\"$L\" 2>&1 || RC=$?; " +
+			e4CheckVolume +
+			"tail -10 \"$L\"; " +
 			"END=$(date +%s); " +
 			"RX_AFTER=$(cat /sys/class/net/eth0/statistics/rx_bytes 2>/dev/null || echo 0); " +
 			"BYTES=$((RX_AFTER - RX_BEFORE)); " +

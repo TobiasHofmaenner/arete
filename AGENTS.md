@@ -41,7 +41,13 @@ Multi-group layout organizes APIs by group name (e.g., `batch`, `apps`). Check t
 - `config/rbac/role.yaml` - from `make manifests`
 - `config/webhook/manifests.yaml` - from `make manifests`
 - `**/zz_generated.*.go` - from `make generate`
+- `dist/chart/templates/crd/*.yaml` - from `make chart-crds`
 - `PROJECT` - from `kubebuilder [OPTIONS]`
+
+### Never Regenerate the Helm Chart
+Apart from its CRDs, `dist/chart/` is edited by hand. Do not run `kubebuilder edit --plugins=helm/v2-alpha`,
+with or without `--force`: it overwrites `values.yaml`, the manager template and other templates with scaffolding.
+See [Option 2: Helm Chart](#option-2-helm-chart).
 
 ### Never Remove Scaffold Markers
 Do NOT delete `// +kubebuilder:scaffold:*` comments. CLI injects code at these markers.
@@ -60,8 +66,9 @@ Ensure you run them against a dedicated [Kind](https://kind.sigs.k8s.io/) cluste
 
 **After editing `*_types.go` or markers:**
 ```
-make manifests  # Regenerate CRDs/RBAC from markers
-make generate   # Regenerate DeepCopy methods
+make manifests   # Regenerate CRDs/RBAC from markers
+make generate    # Regenerate DeepCopy methods
+make chart-crds  # Copy the CRDs into the Helm chart
 ```
 
 **After editing `*.go` files:**
@@ -69,6 +76,19 @@ make generate   # Regenerate DeepCopy methods
 make lint-fix   # Auto-fix code style
 make test       # Run unit tests
 ```
+
+**After editing `dist/chart/`:**
+```
+make lint-chart   # Lint the chart and validate the rendered manifests
+make test-alerts  # Unit-test the alerting rules
+```
+
+**After editing a validation Job or the code that reads its result, and after updating restic or wal-g:**
+```
+make test-validators  # Run them against sound and damaged repositories, without a cluster
+```
+It needs restic, wal-g and versitygw in `PATH` and an installed PostgreSQL server.
+The job `validators` in `.github/workflows/test-e2e.yml` shows where to get them.
 
 ## CLI Commands Cheat Sheet
 
@@ -269,30 +289,21 @@ kubectl apply -f https://raw.githubusercontent.com/<org>/<repo>/<tag>/dist/insta
 
 ### Option 2: Helm Chart
 
+The chart in `dist/chart/` was scaffolded once and has been edited by hand since. Generate only its CRDs, and make
+every other change in the templates and in `values.yaml` directly:
+
 ```bash
-kubebuilder edit --plugins=helm/v2-alpha                      # Generates dist/chart/ (default)
-kubebuilder edit --plugins=helm/v2-alpha --output-dir=charts  # Generates charts/chart/
+make chart-crds   # after a change of the API
+make lint-chart   # helm lint, and the rendered manifests against their schemas
+make test-alerts  # promtool tests of templates/prometheus/rules.yaml
 ```
 
-**For development:**
-```bash
-make helm-deploy IMG=<registry>/<project>:<tag>          # Deploy manager via Helm
-make helm-deploy IMG=$IMG HELM_EXTRA_ARGS="--set ..."    # Deploy with custom values
-make helm-status                                         # Show release status
-make helm-uninstall                                      # Remove release
-make helm-history                                        # View release history
-make helm-rollback                                       # Rollback to previous version
-```
+When `config/rbac/role.yaml` or `config/manager/manager.yaml` changes, make the same change in the chart.
 
 **For end users/production:**
 ```bash
-helm install my-release ./<output-dir>/chart/ --namespace <ns> --create-namespace
+helm install arete dist/chart --namespace arete-system --create-namespace
 ```
-
-**Important:** If you add webhooks or modify manifests after initial chart generation:
-1. Backup any customizations in `<output-dir>/chart/values.yaml` and `<output-dir>/chart/manager/manager.yaml`
-2. Re-run: `kubebuilder edit --plugins=helm/v2-alpha --force` (use same `--output-dir` if customized)
-3. Manually restore your custom values from the backup
 
 ### Publish Container Image
 

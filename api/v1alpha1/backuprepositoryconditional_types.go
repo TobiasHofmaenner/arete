@@ -26,11 +26,14 @@ import (
 // variants (whenHealthy, whenEmpty, whenDegraded) is chosen and the
 // referenced manifest is server-side-applied with this CR as the owner.
 //
-// See ADR-023 for the design rationale; in short: bootstrap-mode-style
-// decisions ("recovery vs initdb") need to be derived from observed
-// repository state at deploy time, with stickiness against transient
-// state flapping enforced by the target system's own immutability rules
-// (e.g., cnpg's bootstrap.* fields are immutable after Cluster creation).
+// Whether a database has to be restored or initialised depends on what the
+// repository holds when it is deployed, not on what was true when the
+// manifest was written. Deriving the choice from the observed state means
+// that nobody has to edit a manifest in an emergency, and that a repository
+// with backups is not initialised over by mistake. The target system's own
+// immutability rules keep the first choice in place when the state changes
+// later (e.g., cnpg's bootstrap.* fields are immutable after Cluster
+// creation).
 type BackupRepositoryConditionalSpec struct {
 	// repositoryRef points to the cluster-scoped BackupRepository whose
 	// state drives the variant selection.
@@ -42,10 +45,18 @@ type BackupRepositoryConditionalSpec struct {
 	// +optional
 	WhenHealthy *VariantSpec `json:"whenHealthy,omitempty"`
 
-	// whenEmpty is the variant materialized when the BR has no successful
-	// backups recorded (claimedLastSuccessfulBackup is nil OR
-	// observedInventory.objectCount == 0). Typical use: an initdb-mode
-	// fresh-bootstrap manifest.
+	// whenEmpty is the variant materialized when the repository is new and
+	// empty. Typical use: an initdb-mode fresh-bootstrap manifest. Because
+	// that cannot be undone, it is applied only when all of this holds:
+	//   - the status of the BackupRepository says so (no backup, no objects),
+	//     is current, describes the location in the current spec and is not
+	//     older than this object,
+	//   - the store, asked again right before the manifest is applied, holds
+	//     no object under the prefix, and no deleted one either as far as the
+	//     credentials may list object versions,
+	//   - arete never knew of a backup in that repository, as far as the status
+	//     of the BackupRepository and of this object say.
+	// Otherwise nothing is applied, and the Decided condition says why.
 	// If nil, no resource is applied in this state.
 	// +optional
 	WhenEmpty *VariantSpec `json:"whenEmpty,omitempty"`
@@ -157,6 +168,14 @@ type BackupRepositoryConditionalStatus struct {
 	// +optional
 	AppliedRef *AppliedResourceRef `json:"appliedRef,omitempty"`
 
+	// observedBackupLocation is copied from the BackupRepository while that
+	// describes a repository in which it knows of a finished backup, now or
+	// earlier. It is kept here because the BackupRepository can be created
+	// again. If the repository is empty later, its backups were deleted, and
+	// whenEmpty is not applied.
+	// +optional
+	ObservedBackupLocation string `json:"observedBackupLocation,omitempty"`
+
 	// observedGeneration is the .metadata.generation this status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -187,11 +206,19 @@ const (
 	BRConditionalReasonOK                  = "OK"
 	BRConditionalReasonRepositoryNotFound  = "RepositoryNotFound"
 	BRConditionalReasonNoVariantForState   = "NoVariantForState"
-	BRConditionalReasonRepositoryUnproven  = "RepositoryUnproven"
 	BRConditionalReasonManifestSourceMiss  = "ManifestSourceMissing"
 	BRConditionalReasonManifestParseFailed = "ManifestParseFailed"
 	BRConditionalReasonApplyFailed         = "ApplyFailed"
 	BRConditionalReasonImmutableConflict   = "ImmutableFieldRejected"
+
+	// RepositoryUnproven: arete has no current proof of the state the
+	// repository seems to be in. It looks again on every probe.
+	BRConditionalReasonRepositoryUnproven = "RepositoryUnproven"
+
+	// RepositoryNotNew: the repository is empty now but held data before, so
+	// whenEmpty is refused. This stays until the data is back or the
+	// BackupRepository points at another prefix.
+	BRConditionalReasonRepositoryNotNew = "RepositoryNotNew"
 )
 
 // +kubebuilder:object:root=true
@@ -206,9 +233,9 @@ const (
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // BackupRepositoryConditional materializes one of three variant
-// manifests based on the live state of a referenced BackupRepository.
-// See ADR-023 for the bootstrap-mode-style use case (cnpg recovery vs
-// initdb).
+// manifests based on the live state of a referenced BackupRepository, for
+// example a cnpg Cluster that restores from the backup if there is one and
+// starts empty if there is none.
 type BackupRepositoryConditional struct {
 	metav1.TypeMeta `json:",inline"`
 

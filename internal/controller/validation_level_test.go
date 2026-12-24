@@ -144,21 +144,135 @@ func TestSettleLevel_NeverValidated(t *testing.T) {
 	}
 }
 
-func TestSettleLevel_NoAnswerReplacesAGoodResultAtOnce(t *testing.T) {
+// It makes no difference whether a run was stopped, its validator never
+// started or its Job was refused: a valid proof stays, and says so.
+func TestSettleLevel_ARunThatCouldNotStart(t *testing.T) {
+	refused := levelOutcome{notRun: condUnknown(aretev1alpha1.ReasonValidationJobRefused, "exceeded quota")}
 	br := provenAt(t0)
-	refused := condUnknown(aretev1alpha1.ReasonValidationJobRefused, "exceeded quota")
-	// Six hours after the last result, well before it expires.
-	got := settleLevel(br, e2Level(br), levelOutcome{notRun: refused}, t0.Add(6*time.Hour))
+	got := settleLevel(br, e2Level(br), refused, t0.Add(8*time.Hour))
+	wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	if attemptReason(got) != aretev1alpha1.ReasonValidationJobRefused {
+		t.Errorf("message = %q", got.Message)
+	}
+
+	// The proof has expired: Unknown, with the cause.
+	setCond(br, aretev1alpha1.ConditionMetadataValid, got)
+	got = settleLevel(br, e2Level(br), refused, t0.Add(9*time.Hour))
 	wantCond(t, got, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationJobRefused)
 
 	// Another level's Job is running, so nothing is attempted: still unknown.
 	setCond(br, aretev1alpha1.ConditionMetadataValid, got)
-	wantCond(t, settleLevel(br, e2Level(br), levelOutcome{}, t0.Add(6*time.Hour)),
+	wantCond(t, settleLevel(br, e2Level(br), levelOutcome{}, t0.Add(9*time.Hour)),
 		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationJobRefused)
 
 	// The Job could be created: it is not green before it has a result.
-	wantCond(t, settleLevel(br, e2Level(br), levelOutcome{jobActive: true}, t0.Add(6*time.Hour)),
+	wantCond(t, settleLevel(br, e2Level(br), levelOutcome{jobActive: true}, t0.Add(9*time.Hour)),
 		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationPending)
+}
+
+// A run that may have ended with a rejection. With an interval it is repeated
+// soon. Without one nothing would ever repeat it, so the proof must not stand.
+func TestSettleLevel_DoubtNeedsAnotherRun(t *testing.T) {
+	for reason := range doubtReasons {
+		out := levelOutcome{completedResult: condUnknown(reason, "x"), completedAt: &t1}
+		br := provenAt(t0)
+		br.Status.LastFullRetrieval.CompletedAt = *mtime(t1)
+		wantCond(t, settleLevel(br, e4Level(br), out, t1), metav1.ConditionUnknown, reason)
+
+		br.Spec.FullRetrievalInterval = &metav1.Duration{Duration: 30 * 24 * time.Hour}
+		got := settleLevel(br, e4Level(br), out, t1)
+		wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, got)
+		if at, _ := e4Level(br).dueAt(); !at.Equal(t1.Add(24 * time.Hour)) {
+			t.Errorf("%s: repeated at %v, want a day after %v", reason, at, t1)
+		}
+
+		// The interval is removed before the repetition.
+		br.Spec.FullRetrievalInterval = nil
+		wantCond(t, settleLevel(br, e4Level(br), levelOutcome{idle: true}, t1), metav1.ConditionUnknown, reason)
+	}
+}
+
+// An API server with an older CRD drops the time of the last success, so the
+// expiry of a good result is not known. It must not last for ever.
+func TestSettleLevel_NoRecordedSuccess(t *testing.T) {
+	br, now := provenAt(t0), t0.Add(time.Hour)
+	stopped := levelOutcome{
+		completedResult: condUnknown(aretev1alpha1.ReasonRepositoryLocked, "locked"), completedAt: &now,
+	}
+	reconcile := func(out levelOutcome) *metav1.Condition {
+		br.Status.VerifiedLastSuccessfulValidationAt = nil
+		adoptSuccessTimes(br)
+		recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out)
+		c := settleLevel(br, e2Level(br), out, now)
+		setCond(br, aretev1alpha1.ConditionMetadataValid, c)
+		return c
+	}
+	wantCond(t, reconcile(levelOutcome{}), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+	reconcile(stopped)
+	for range 2 {
+		got := reconcile(levelOutcome{})
+		wantCond(t, got, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
+		if attemptReason(got) != aretev1alpha1.ReasonRepositoryLocked {
+			t.Errorf("message = %q", got.Message)
+		}
+	}
+	good := levelOutcome{completedResult: goodResult, completedAt: &now}
+	wantCond(t, reconcile(good), metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+}
+
+func TestSettleLevel_AStoppedRunTakesNothingFromAValidProof(t *testing.T) {
+	const allowance = 8*time.Hour + 40*time.Minute // see TestSettleLevel_ResultsExpire
+	stopped := func(reason string) levelOutcome {
+		return levelOutcome{completedResult: condUnknown(reason, "stopped"), completedAt: new(t0.Add(6 * time.Hour))}
+	}
+	settle := func(br *aretev1alpha1.BackupRepository, out levelOutcome, now time.Time) *metav1.Condition {
+		recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out)
+		c := settleLevel(br, e2Level(br), out, now)
+		setCond(br, aretev1alpha1.ConditionMetadataValid, c)
+		return c
+	}
+	br := provenAt(t0)
+
+	for _, reason := range []string{aretev1alpha1.ReasonValidationInterrupted, aretev1alpha1.ReasonRepositoryLocked} {
+		got := settle(br, stopped(reason), t0.Add(7*time.Hour))
+		wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		if attemptReason(got) != reason || strings.Count(got.Message, noAnswerNote) != 1 {
+			t.Fatalf("message = %q, want it to name the last attempt only", got.Message)
+		}
+	}
+	// It is not extended either, and the message then says what happened.
+	got := settle(br, levelOutcome{}, t0.Add(allowance+time.Second))
+	wantCond(t, got, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationOverdue)
+	if !strings.Contains(got.Message, aretev1alpha1.ReasonRepositoryLocked) {
+		t.Errorf("message = %q", got.Message)
+	}
+	if again := settle(br, levelOutcome{}, t0.Add(allowance+time.Minute)); again.Message != got.Message {
+		t.Errorf("the message changes on every probe:\n%s\n%s", got.Message, again.Message)
+	}
+	// A run without an answer proves nothing once the proof has expired.
+	wantCond(t, settle(br, stopped(aretev1alpha1.ReasonValidationInterrupted), t0.Add(allowance+time.Hour)),
+		metav1.ConditionUnknown, aretev1alpha1.ReasonValidationInterrupted)
+
+	t.Run("the interval is raised", func(t *testing.T) {
+		br := provenAt(t0)
+		settle(br, stopped(aretev1alpha1.ReasonRepositoryLocked), t0.Add(7*time.Hour))
+		settle(br, levelOutcome{}, t0.Add(10*time.Hour))
+		br.Spec.MetadataValidationInterval.Duration = 24 * time.Hour
+		got := settle(br, levelOutcome{}, t0.Add(10*time.Hour))
+		wantCond(t, got, metav1.ConditionTrue, aretev1alpha1.ReasonProbeSucceeded)
+		if attemptReason(got) != aretev1alpha1.ReasonRepositoryLocked {
+			t.Errorf("message = %q", got.Message)
+		}
+	})
+
+	t.Run("a rejection replaces it at once", func(t *testing.T) {
+		br := provenAt(t0)
+		settle(br, stopped(aretev1alpha1.ReasonValidationInterrupted), t0.Add(7*time.Hour))
+		bad := condFalse(aretev1alpha1.ReasonMetadataValidationFailed, "bad pack")
+		got := settle(br, levelOutcome{completedResult: bad, completedAt: new(t0.Add(8 * time.Hour))}, t0.Add(8*time.Hour))
+		wantCond(t, got, metav1.ConditionFalse, aretev1alpha1.ReasonMetadataValidationFailed)
+	})
 }
 
 func TestSettleLevel_StartedAfterADelay(t *testing.T) {
@@ -207,7 +321,7 @@ func TestSettleLevel_ARejectionStaysUntilItIsRefuted(t *testing.T) {
 		t.Fatalf("message = %q", got.Message)
 	}
 	got = rejected(levelOutcome{jobActive: true, running: true}, t2)
-	if attemptReason(got) != "" {
+	if attemptReason(got) != aretev1alpha1.ReasonValidationPending {
 		t.Fatalf("the validator runs, the note about its start is outdated: %q", got.Message)
 	}
 
@@ -267,6 +381,22 @@ func TestAdoptSuccessTimes(t *testing.T) {
 	}
 	if st.VerifiedLastSuccessfulSampledRetrievalAt != nil {
 		t.Error("the last run failed; when one succeeded is not known")
+	}
+
+	// The older version ran in between: it recorded a newer good run, but not
+	// that it was the last good one.
+	st.VerifiedLastValidationAt = mtime(t1)
+	adoptSuccessTimes(br)
+	if !st.VerifiedLastSuccessfulValidationAt.Time.Equal(t1) {
+		t.Errorf("last success = %v, want the time of the good run after it, %v", st.VerifiedLastSuccessfulValidationAt, t1)
+	}
+	// Still True, but the last run gave no answer.
+	st.VerifiedLastValidationAt = mtime(t2)
+	setCond(br, aretev1alpha1.ConditionMetadataValid,
+		withNoAnswer(goodResult, condUnknown(aretev1alpha1.ReasonValidationInterrupted, "x"), false))
+	adoptSuccessTimes(br)
+	if !st.VerifiedLastSuccessfulValidationAt.Time.Equal(t1) {
+		t.Errorf("an interrupted run was taken for a proof: %v", st.VerifiedLastSuccessfulValidationAt)
 	}
 }
 
@@ -393,4 +523,84 @@ func TestValidUntil(t *testing.T) {
 	if _, ok := e2Level(br).validUntil(br.Spec.ProbeInterval.Duration); ok {
 		t.Error("without a good result there is nothing that could expire")
 	}
+}
+
+func TestDueAt(t *testing.T) {
+	const day = 24 * time.Hour
+	hours := func(h float64) *metav1.Time { return mtime(t0.Add(time.Duration(h * float64(time.Hour)))) }
+	every := func(d time.Duration) *metav1.Duration { return &metav1.Duration{Duration: d} }
+
+	// Times are in hours after t0.
+	cases := map[string]struct {
+		level validationLevel
+		want  float64
+	}{
+		"a good result": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(1), lastSuccess: hours(1)}, 7},
+		"rejected for the first time": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(6), lastSuccess: hours(0), notGoodSince: hours(6.01)}, 7},
+		"rejected for two hours": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(8), lastSuccess: hours(0), notGoodSince: hours(6)}, 10},
+		"rejected for days": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(100), lastSuccess: hours(0), notGoodSince: hours(6)}, 106},
+		"rejected, never proven good": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(1), notGoodSince: hours(1)}, 2},
+		"no answer from a run by hand, the scheduled one is not due yet": {
+			validationLevel{interval: every(6 * time.Hour), lastRun: hours(2), lastSuccess: hours(0)}, 3},
+		"never more often than the interval": {
+			validationLevel{interval: every(30 * time.Minute), lastRun: hours(1), notGoodSince: hours(1)}, 1.5},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tc.level.retryPause = time.Hour
+			at, ok := tc.level.dueAt()
+			if want := hours(tc.want).Time; !ok || !at.Equal(want) {
+				t.Errorf("due at %v (%v), want %v", at, ok, want)
+			}
+		})
+	}
+
+	t.Run("a level that never ran is due", func(t *testing.T) {
+		if !(validationLevel{interval: every(time.Hour)}).due(t0) {
+			t.Error("not due")
+		}
+	})
+
+	t.Run("a full retrieval by hand is never repeated", func(t *testing.T) {
+		br := provenAt(t0)
+		br.Status.VerifiedLastSuccessfulFullRetrievalAt = nil
+		setCond(br, aretev1alpha1.ConditionFullRetrievalCompleted, condFalse(aretev1alpha1.ReasonFullRetrievalFailed, "x"))
+		if e4Level(br).due(t0.Add(365 * day)) {
+			t.Error("due without fullRetrievalInterval")
+		}
+	})
+
+	// The traffic of a repository that is rejected every time.
+	t.Run("the pause grows", func(t *testing.T) {
+		br := provenAt(t0)
+		br.Spec.SampledRetrievalInterval, br.Spec.FullRetrievalInterval = every(7*day), every(30*day)
+		for _, tc := range []struct {
+			level   validationLevel
+			most    int
+			atLeast time.Duration
+		}{{e3Level(br), 11, 10 * time.Minute}, {e4Level(br), 6, day}} {
+			l, runs := tc.level, 0
+			first := t0.Add(l.interval.Duration)
+			l.lastRun, l.notGoodSince = mtime(first), mtime(first)
+			for {
+				next, _ := l.dueAt()
+				if next.Sub(l.lastRun.Time) < tc.atLeast {
+					t.Fatalf("%s is repeated after %v", l.name, next.Sub(l.lastRun.Time))
+				}
+				if next.After(first.Add(l.interval.Duration)) {
+					break
+				}
+				l.lastRun = mtime(next)
+				runs++
+			}
+			if runs < 3 || runs > tc.most {
+				t.Errorf("%s was repeated %d times within one interval, want 3 to %d", l.name, runs, tc.most)
+			}
+		}
+	})
 }

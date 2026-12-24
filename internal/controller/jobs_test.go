@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,6 +188,7 @@ func TestValidationJobs_OnlyOwnedJobsCount(t *testing.T) {
 	now := time.Now()
 	br := jobTestRepository()
 	br.Status.VerifiedLastValidationAt = mtime(now.Add(-time.Hour))
+	br.Status.VerifiedLastSuccessfulValidationAt = br.Status.VerifiedLastValidationAt
 	// Same labels, but not controlled by this BackupRepository: created by
 	// someone else in the namespace, or left over from a deleted object.
 	r := jobTestReconciler(t, finishedJob("e2-foreign", labelLevelE2, nil, now.Add(-2*time.Minute), true))
@@ -195,20 +197,8 @@ func TestValidationJobs_OnlyOwnedJobsCount(t *testing.T) {
 	if out.completedResult != nil {
 		t.Fatal("a Job arete does not control was accepted as a validation result")
 	}
-	if busy, err := r.validationJobInFlight(context.Background(), br); err != nil || busy {
-		t.Fatalf("busy=%v err=%v", busy, err)
-	}
-}
-
-func TestValidationJobInFlight(t *testing.T) {
-	br := jobTestRepository()
-	running := finishedJob("e3-running", labelLevelE3, br, time.Now(), true)
-	running.Status = batchv1.JobStatus{Active: 1}
-	r := jobTestReconciler(t, running)
-
-	busy, err := r.validationJobInFlight(context.Background(), br)
-	if err != nil || !busy {
-		t.Fatalf("a running E3 Job must block other levels: busy=%v err=%v", busy, err)
+	if jobs, err := r.listValidationJobs(context.Background(), r.Client, br, ""); err != nil || len(jobs) > 0 {
+		t.Fatalf("Jobs=%v err=%v", jobs, err)
 	}
 }
 
@@ -327,23 +317,43 @@ func TestValidatorEnv(t *testing.T) {
 	})
 }
 
-func TestLatestCompletion(t *testing.T) {
+func TestLevelAfterJobs(t *testing.T) {
 	now := time.Now()
 	br := jobTestRepository()
 	older, newer := now.Add(-time.Hour), now.Add(-time.Minute)
-	jobs := []batchv1.Job{*finishedJob("a", labelLevelE2, br, newer, true)}
+	jobs := func(good bool) []batchv1.Job {
+		return []batchv1.Job{*finishedJob("a", labelLevelE2, br, newer, good)}
+	}
+	recorded := func(at time.Time) validationLevel {
+		return validationLevel{lastRun: mtime(at), lastSuccess: mtime(at)}
+	}
 
-	if got := latestCompletion(nil, nil); got != nil {
-		t.Errorf("nothing known: got %v", got)
+	if got := (validationLevel{}).afterJobs(nil); got.lastRun != nil {
+		t.Errorf("nothing known: got %v", got.lastRun)
 	}
-	if got := latestCompletion(mtime(older), nil); !got.Time.Equal(older) {
-		t.Errorf("no Jobs: got %v, want the recorded time", got)
+	if got := recorded(older).afterJobs(nil); !got.lastRun.Time.Equal(older) {
+		t.Errorf("no Jobs: got %v, want the recorded time", got.lastRun)
 	}
-	if got := latestCompletion(mtime(older), jobs); got.Sub(newer).Abs() > time.Second {
-		t.Errorf("a newer finished Job must win: got %v, want %v", got, newer)
+	if got := recorded(older).afterJobs(jobs(true)); got.lastRun.Sub(newer).Abs() > time.Second || !got.lastRunSucceeded() {
+		t.Errorf("a newer good Job must win: %v, %v", got.lastRun, got.lastSuccess)
 	}
-	if got := latestCompletion(mtime(now), jobs); got.Sub(now).Abs() > time.Second {
-		t.Errorf("a newer recorded time must win: got %v, want %v", got, now)
+	if got := recorded(older).afterJobs(jobs(false)); got.lastRun.Sub(newer).Abs() > time.Second || got.lastRunSucceeded() {
+		t.Errorf("a newer failed Job is a run, but not a good one: %v, %v", got.lastRun, got.lastSuccess)
+	}
+	if got := recorded(now).afterJobs(jobs(true)); got.lastRun.Sub(now).Abs() > time.Second {
+		t.Errorf("a newer recorded time must win: got %v, want %v", got.lastRun, now)
+	}
+}
+
+func TestJobCompletionTime(t *testing.T) {
+	created, failed := t0, t0.Add(29*time.Minute)
+	j := finishedJob("a", labelLevelE2, nil, created, false)
+	if got := jobCompletionTime(j); !got.Equal(created) {
+		t.Errorf("nothing says when it failed: got %v", got)
+	}
+	j.Status.Conditions[0].LastTransitionTime = metav1.NewTime(failed)
+	if got := jobCompletionTime(j); !got.Equal(failed) {
+		t.Errorf("got %v, want the time of the condition, %v", got, failed)
 	}
 }
 
@@ -384,9 +394,11 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 				work, bin := t.TempDir(), t.TempDir()
 				// The stand-in prints more than ten lines (the script tails
 				// ten) and, like wal-g backup-fetch, writes into the
-				// directory it is given.
+				// directory it is given. With more retries wal-g does not give up
+				// on a damaged file before the deadline of the Job.
 				stub := "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo \"line $i\"; done\n" +
 					"[ \"$1\" = backup-fetch ] && echo restored > \"$2/PG_VERSION\"\n" +
+					"[ \"$1\" = backup-fetch ] && [ \"$WALG_DOWNLOAD_FILE_RETRIES\" -gt 2 ] && exit 9\n" +
 					"exit ${STUB_RC}\n"
 				if err := os.WriteFile(filepath.Join(bin, tc.binary), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
@@ -396,7 +408,8 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 					t.Fatal(err)
 				}
 				cmd := exec.Command(sh, "-c", script)
-				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"),
+				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TMPDIR="+t.TempDir(),
+					"WALG_DOWNLOAD_FILE_RETRIES=15", // from extraEnv
 					"STUB_RC="+map[int]string{0: "0", 3: "3"}[wantRC])
 				out, err := cmd.CombinedOutput()
 
@@ -426,6 +439,52 @@ func TestE4Script_ExitStatusIsTheValidators(t *testing.T) {
 					if _, err := os.Stat(filepath.Join(work, "extract")); !os.IsNotExist(err) {
 						t.Error("the restored data directory was left on the volume")
 					}
+				}
+			})
+		}
+	}
+}
+
+// A tool that ends because the volume is full exits like one that found the
+// repository damaged. What it wrote on the way tells them apart.
+func TestE4Script_FullVolume(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh available")
+	}
+	cases := map[string]struct {
+		output   string
+		rc, want int
+	}{
+		"failed, full":            {"write /work/extract/base/5/16384: no space left on device", 1, e4VolumeFull},
+		"failed, quota used up":   {"write /work/cache/index/d9/tmp-1: disk quota exceeded", 1, e4VolumeFull},
+		"failed, damaged":         {"invalid frame checksum", 1, 1},
+		"succeeded after a retry": {"write /work/cache/index/d9/tmp-1: no space left on device", 0, 0},
+	}
+	for format, binary := range map[aretev1alpha1.BackupFormat]string{
+		aretev1alpha1.BackupFormatWalg: "wal-g", aretev1alpha1.BackupFormatRestic: "restic",
+	} {
+		for name, tc := range cases {
+			t.Run(string(format)+" "+name, func(t *testing.T) {
+				bin := t.TempDir()
+				// The message is not among the last ten lines, which are printed.
+				tool := fmt.Sprintf("#!/bin/sh\necho '%s' >&2\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo; done\nexit %d\n",
+					tc.output, tc.rc)
+				if err := os.WriteFile(filepath.Join(bin, binary), []byte(tool), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				script, err := e4Script(format, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(sh, "-c", script)
+				cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "TMPDIR="+t.TempDir())
+				out, _ := cmd.CombinedOutput()
+				if got := cmd.ProcessState.ExitCode(); got != tc.want {
+					t.Fatalf("exit code %d, want %d\n%s", got, tc.want, out)
+				}
+				if stats := parseE4Stats(string(out)); stats == nil || stats.FailedObjects != int64(min(tc.want, 1)) {
+					t.Errorf("stats = %+v\n%s", stats, out)
 				}
 			})
 		}

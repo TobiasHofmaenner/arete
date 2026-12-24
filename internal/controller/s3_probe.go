@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,10 +36,33 @@ import (
 )
 
 // We use minio-go (not aws-sdk-go-v2) because aws-sdk-go-v2 emits
-// `Amz-Sdk-Invocation-Id` / `Amz-Sdk-Request` middleware headers that
-// some proxy chains (notably Cloudflare-fronted Ceph RGW) mangle, breaking
-// SigV4 verification at the backend. minio-go is purpose-built for
+// `Amz-Sdk-Invocation-Id` / `Amz-Sdk-Request` middleware headers. They are
+// part of the signature, and some reverse proxies in front of a store change
+// them, which breaks SigV4 verification at the backend. minio-go is built for
 // S3-compatible backends and avoids those headers entirely.
+
+// A store that stops in the middle of an answer keeps the connection open, and
+// neither the S3 client nor the operating system ends the wait. Every read
+// therefore has a limit:
+//
+//   - storeSilence is part of listObjects and readObject, which all listings
+//     and downloads go through,
+//   - each caller bounds the whole of what it reads (smallReadTimeout,
+//     inventoryTimeout, walgCheckTimeout),
+//   - storeTimeout bounds the probe, the listing and the check of one reconcile
+//     together.
+//
+// A read that runs into a limit is an error like any other, never an answer.
+
+// storeSilence is how long a listing or a download waits for the next piece of
+// an answer. The S3 client gives up on a request without any answer after a
+// minute and repeats it, so this leaves room for a second attempt. A variable
+// so that tests need not wait.
+var storeSilence = 2 * time.Minute
+
+// smallReadTimeout bounds a request that every working store answers at once:
+// a short listing or a small file. A variable for the same reason.
+var smallReadTimeout = 30 * time.Second
 
 // S3Credentials carries the resolved values from the credentialsSecret.
 type S3Credentials struct {
@@ -60,8 +85,8 @@ type probeResult struct {
 	BucketSecurityReason  string
 	BucketSecurityMessage string
 
-	// Producer-claimed metadata. Per-format ownership of claimedLatestBackup
-	// (see ADR-023 / project_arete_pass3_status_additions memory):
+	// Producer-claimed metadata. Each format has one level that owns
+	// claimedLatestBackup, so that two sources never overwrite each other:
 	//   - wal-g: E1 sentinel parsing OWNS the full LatestBackup struct
 	//     (sentinels are plaintext; size + timestamp + name all available
 	//     here for free). E2 doesn't touch it.
@@ -74,6 +99,14 @@ type probeResult struct {
 	DetectedVersion      string
 	LastSuccessfulBackup *metav1.Time
 	LatestBackup         *aretev1alpha1.LatestBackupStatus // wal-g only at E1; nil for restic
+
+	// BackupListed says that the store lists a finished backup, also when
+	// BackupStateErr says that nothing more could be found out about it.
+	BackupListed bool
+
+	// IgnoredBackup says which backup does not count because it is dated in the
+	// future (see byAge), "" if there is none.
+	IgnoredBackup string
 
 	// NewestWALSegment and BackupComplete exist for wal-g only and are filled
 	// in by probeWalg, not by probeRepository.
@@ -98,6 +131,15 @@ type probeResult struct {
 	// not kept. (That of another location is gone already, see
 	// discardObsoleteResults.)
 	InventoryObsolete bool
+}
+
+// storeAnswered reports whether the store could be reached and delivered what
+// the probe asked for. A store can list and still not deliver, and a validator
+// fails then as it does for a damaged repository. A marker file that arrived
+// and cannot be parsed is an answer.
+func (p probeResult) storeAnswered() bool {
+	return p.Reachable && (p.BackupStateErr == nil ||
+		errors.Is(p.BackupStateErr, errMarkerDamaged) || errors.Is(p.BackupStateErr, errFormatNotImplemented))
 }
 
 // probeRepository runs one E1 cycle. Pure function over (spec, creds) — no
@@ -140,12 +182,7 @@ func probeRepository(
 	// Phase 3: format-aware sentinel parse. wal-g returns full latestBackup
 	// (sentinel is plaintext); restic returns only the timestamp (everything
 	// else needs decryption — that's E2's job).
-	format, version, lastSuccess, latest, stateErr := detectFormatAndTimestamp(ctx, client, spec)
-	result.DetectedFormat = format
-	result.DetectedVersion = version
-	result.LastSuccessfulBackup = lastSuccess
-	result.LatestBackup = latest
-	result.BackupStateErr = stateErr
+	result.BackupStateErr = readBackupState(ctx, client, spec, &result)
 
 	return result
 }
@@ -175,16 +212,16 @@ func checkReachability(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (bool, string, string) {
 	const probeReachabilityCap = 10
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	count := 0
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
+	for _, err := range listObjects(listCtx, client, spec.S3.Bucket, minio.ListObjectsOptions{
 		Prefix:    spec.S3.Prefix + "/",
 		Recursive: false,
 	}) {
-		if obj.Err != nil {
-			reason, msg := classifyS3Error(obj.Err)
+		if err != nil {
+			reason, msg := classifyS3Error(err)
 			return false, reason, msg
 		}
 		count++
@@ -241,7 +278,7 @@ const (
 func checkDeclaredBucketSettings(
 	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
 ) (checked []string, ok bool, reason, message string) {
-	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	if spec.S3.RequireObjectLock {
@@ -299,10 +336,10 @@ func classifyS3Error(err error) (string, string) {
 	return aretev1alpha1.ReasonS3Unreachable, err.Error()
 }
 
-// detectFormatAndTimestamp does a format-specific lookup. Returns the
-// detected format + version, the most recent successful backup's
-// timestamp (drives BackupCurrent), and — for formats whose E1 can
-// produce it — the full LatestBackup struct.
+// readBackupState does a format-specific lookup. It sets the detected format +
+// version, the most recent successful backup's timestamp (drives
+// BackupCurrent) and, for formats whose E1 can produce it, the full
+// LatestBackup struct.
 //
 // Per-format ownership of claimedLatestBackup:
 //   - wal-g: E1 owns it (sentinel is plaintext)
@@ -311,31 +348,53 @@ func classifyS3Error(err error) (string, string) {
 //
 // The returned error is non-nil when the lookup could not be completed. A nil
 // timestamp with a nil error means the store answered and holds no backup.
-func detectFormatAndTimestamp(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (
-	format string, version string,
-	lastSuccess *metav1.Time, latest *aretev1alpha1.LatestBackupStatus, err error,
-) {
+func readBackupState(
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
 	switch spec.Format {
 	case aretev1alpha1.BackupFormatWalg:
-		v, t, l, err := readWalgSentinel(ctx, client, spec)
-		return "walg", v, t, l, err
+		out.DetectedFormat = "walg"
+		return readWalgSentinel(ctx, client, spec, out)
 	case aretev1alpha1.BackupFormatRestic:
-		// detectedVersion stays empty for restic at E1 — restic encrypts
+		// DetectedVersion stays empty for restic at E1: restic encrypts
 		// the config file, so version determination requires E2.
 		// LatestBackup nil here; E2 populates it from `restic snapshots`.
-		t, err := readResticLatestSnapshotTime(ctx, client, spec)
-		return "restic", "", t, nil, err
+		out.DetectedFormat = "restic"
+		return readResticLatestSnapshotTime(ctx, client, spec, out)
 	case aretev1alpha1.BackupFormatBarman:
-		return "barman", "", nil, nil, errFormatNotImplemented
+		out.DetectedFormat = "barman"
 	}
-	return "", "", nil, nil, errFormatNotImplemented
+	return errFormatNotImplemented
+}
+
+// byAge sorts backups by the time at which the store received them: the newest
+// first, and those dated in the future behind all others. How old such a backup
+// is cannot be told, and it would hide every later one until that date.
+func byAge(a, b, now time.Time) int {
+	switch aheadA, aheadB := forceTimestampInFuture(a, now), forceTimestampInFuture(b, now); {
+	case aheadA && !aheadB:
+		return 1
+	case aheadB && !aheadA:
+		return -1
+	}
+	return b.Compare(a)
+}
+
+// ignoredBackup describes the backup with the latest date if it is not the one
+// that counts.
+func ignoredBackup(kind, name string, latest, counts time.Time) string {
+	if !latest.After(counts) {
+		return ""
+	}
+	return fmt.Sprintf("%s %s is ignored, because it is dated %s, which is in the future", kind, name, stamp(latest))
 }
 
 // errFormatNotImplemented marks a format the API accepts but arete cannot
 // read yet. Reported as Unknown, never as an empty repository.
 var errFormatNotImplemented = errors.New("backup format is not implemented")
+
+// errMarkerDamaged marks a marker file that was read and makes no sense.
+var errMarkerDamaged = errors.New("not valid")
 
 // --- wal-g ---
 
@@ -362,51 +421,58 @@ type walgSentinel struct {
 }
 
 // readWalgSentinel parses the most-recent backup_stop_sentinel.json under
-// <prefix>/basebackups_005/ to extract:
+// <prefix>/basebackups_005/ (see byAge) to extract:
 //   - detected version string (sentinel-vN/pg-X.Y.Z)
 //   - claimedLastSuccessfulBackup timestamp (load-bearing for BackupCurrent)
 //   - full claimedLatestBackup struct (name from filename, size + time
 //     from sentinel JSON)
 //
-// No sentinel at all is not an error: it returns nil values and a nil error
-// (the repository holds no completed base backup). A listing that fails, or a
-// sentinel that cannot be fetched or parsed, returns an error.
+// No sentinel at all is not an error: it leaves nil values and returns a nil
+// error (the repository holds no completed base backup). A listing that fails,
+// or a sentinel that cannot be fetched or parsed, returns an error.
 func readWalgSentinel(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (string, *metav1.Time, *aretev1alpha1.LatestBackupStatus, error) {
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
 	// wal-g writes one sentinel per base backup at the top of
 	// `<prefix>/basebackups_005/`, next to the per-backup directories.
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
 	store := newWalgStore(client, spec)
 	backups, err := store.backups(listCtx)
-	if err != nil {
-		return "", nil, nil, err
+	if err != nil || len(backups) == 0 {
+		return err
 	}
-	if len(backups) == 0 {
-		return "", nil, nil, nil
-	}
+	out.BackupListed = true
 	newest := backups[0]
 	var s walgSentinel
 	if err := store.sentinel(ctx, newest.name, &s); err != nil {
-		return "", nil, nil, err
+		return err
 	}
 
-	version := fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
+	out.DetectedVersion = fmt.Sprintf("sentinel-v%d/pg-%s", s.Version, formatPgVersion(s.PgVersion))
 	createdAt := parseWalgTime(s.FinishTime, newest.completed)
-	ts := metav1.NewTime(createdAt)
+	// wal-g uploads the sentinel after the backup has finished. A later finish
+	// time comes from a wrong clock on the database host.
+	if newest.completed.Before(createdAt) {
+		createdAt = newest.completed
+	}
+	out.LastSuccessfulBackup = new(metav1.NewTime(createdAt))
 
 	latest := &aretev1alpha1.LatestBackupStatus{
 		Name:      newest.name,
-		CreatedAt: ts,
+		CreatedAt: *out.LastSuccessfulBackup,
 		SizeBytes: *resource.NewQuantity(s.CompressedSize, resource.BinarySI),
 	}
 	if s.UncompressedSize > 0 {
 		uq := resource.NewQuantity(s.UncompressedSize, resource.BinarySI)
 		latest.UncompressedSizeBytes = uq
 	}
-	return version, &ts, latest, nil
+	out.LatestBackup = latest
+
+	last := slices.MaxFunc(backups, func(a, b walgBackup) int { return a.completed.Compare(b.completed) })
+	out.IgnoredBackup = ignoredBackup("base backup", last.name, last.completed, newest.completed)
+	return nil
 }
 
 // parseWalgTime parses wal-g's time format (RFC3339-ish with microseconds)
@@ -441,9 +507,9 @@ func formatPgVersion(v int) string {
 
 // --- restic ---
 
-// readResticLatestSnapshotTime enumerates <prefix>/snapshots/ and returns
-// the LastModified of the most recent snapshot file — the load-bearing
-// timestamp for BackupCurrent.
+// readResticLatestSnapshotTime enumerates <prefix>/snapshots/ and reads
+// the LastModified of the most recent snapshot file (see byAge), the
+// load-bearing timestamp for BackupCurrent.
 //
 // IMPORTANT: restic encrypts EVERYTHING in the repo, including config and
 // snapshot contents. We can't determine the restic format version, the
@@ -453,45 +519,130 @@ func formatPgVersion(v int) string {
 // Snapshot file LastModified is reliable — restic creates one file per
 // snapshot and never rewrites them.
 //
-// An empty snapshots/ directory returns (nil, nil). A listing that fails
-// returns an error, so "could not list" is never mistaken for "no snapshots".
+// An empty snapshots/ directory leaves no timestamp and returns no error. A
+// listing that fails returns an error, so "could not list" is never mistaken
+// for "no snapshots".
 func readResticLatestSnapshotTime(
-	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec,
-) (*metav1.Time, error) {
-	listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx context.Context, client *minio.Client, spec aretev1alpha1.BackupRepositorySpec, out *probeResult,
+) error {
+	listCtx, cancel := context.WithTimeout(ctx, smallReadTimeout)
 	defer cancel()
 
-	var newest time.Time
-	count := 0
-	for obj := range client.ListObjects(listCtx, spec.S3.Bucket, minio.ListObjectsOptions{
-		Prefix:    spec.S3.Prefix + "/snapshots/",
+	now := time.Now()
+	dir := spec.S3.Prefix + "/snapshots/"
+	var newest, last minio.ObjectInfo // the one that counts, and the one with the latest date
+	for obj, err := range listObjects(listCtx, client, spec.S3.Bucket, minio.ListObjectsOptions{
+		Prefix:    dir,
 		Recursive: false,
 	}) {
-		if obj.Err != nil {
-			return nil, fmt.Errorf("list %s/snapshots/: %w", spec.S3.Prefix, obj.Err)
+		if err != nil {
+			return fmt.Errorf("list %s: %w", dir, err)
 		}
-		count++
-		if obj.LastModified.After(newest) {
-			newest = obj.LastModified
+		if !out.BackupListed || byAge(obj.LastModified, newest.LastModified, now) < 0 {
+			newest = obj
+		}
+		if obj.LastModified.After(last.LastModified) {
+			last = obj
+		}
+		out.BackupListed = true
+	}
+	if out.BackupListed {
+		out.LastSuccessfulBackup = new(metav1.NewTime(newest.LastModified))
+		out.IgnoredBackup = ignoredBackup("snapshot", strings.TrimPrefix(last.Key, dir), last.LastModified, newest.LastModified)
+	}
+	return nil
+}
+
+// ----- reading with a limit -----
+
+// listObjects lists what lies under opts.Prefix. A listing that did not reach
+// its end always yields an error as its last element. minio-go ends the loop
+// without one when the context expires between two pages, and half a listing
+// would look like missing objects.
+//
+// It leaves out folder objects: zero bytes, and a key that ends with "/". The
+// web console of a store and some other clients create them. They hold nothing,
+// and no backup tool writes or reads them. A common prefix looks the same, but
+// has no date.
+func listObjects(
+	ctx context.Context, client *minio.Client, bucket string, opts minio.ListObjectsOptions,
+) iter.Seq2[minio.ObjectInfo, error] {
+	return func(yield func(minio.ObjectInfo, error) bool) {
+		ctx, heard, stop := untilSilent(ctx)
+		defer stop()
+		for obj := range client.ListObjectsIter(ctx, bucket, opts) {
+			if obj.Err != nil {
+				yield(minio.ObjectInfo{}, readError(ctx, obj.Err))
+				return
+			}
+			heard()
+			if obj.Size == 0 && strings.HasSuffix(obj.Key, "/") && !obj.LastModified.IsZero() {
+				continue
+			}
+			if !yield(obj, nil) {
+				return
+			}
+		}
+		if err := context.Cause(ctx); err != nil {
+			yield(minio.ObjectInfo{}, err)
 		}
 	}
-	if count == 0 {
-		return nil, nil
+}
+
+// readObject passes the content of an object to consume, as a stream.
+func readObject(
+	ctx context.Context, client *minio.Client, bucket, key string, consume func(io.Reader) error,
+) error {
+	ctx, heard, stop := untilSilent(ctx)
+	defer stop()
+	obj, err := client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return err
 	}
-	t := metav1.NewTime(newest)
-	return &t, nil
+	defer func() { _ = obj.Close() }()
+	if err := consume(readerFunc(func(p []byte) (int, error) {
+		n, err := obj.Read(p)
+		heard()
+		return n, err
+	})); err != nil {
+		return readError(ctx, err)
+	}
+	return nil
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// untilSilent returns a context that ends when heard has not been called for
+// storeSilence. stop releases it.
+func untilSilent(parent context.Context) (ctx context.Context, heard, stop func()) {
+	limit := storeSilence
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(limit, func() { cancel(fmt.Errorf("the store sent nothing for %s", limit)) })
+	return ctx, func() { timer.Reset(limit) }, func() { timer.Stop(); cancel(nil) }
+}
+
+// readError returns why a read failed. When its context has ended that is the
+// reason, and err only says that the connection was closed.
+func readError(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
 }
 
 // getObjectBody reads an S3 object fully into memory. Only used for tiny
-// sentinel/config files — guarded by a hard size cap to refuse to slurp
+// sentinel and config files, and guarded by a hard size cap to refuse to slurp
 // anything large by accident.
-func getObjectBody(ctx context.Context, client *minio.Client, bucket, key string) ([]byte, error) {
+func getObjectBody(ctx context.Context, client *minio.Client, bucket, key string) (body []byte, err error) {
 	const maxBytes = 64 * 1024 // sentinel files are well under 1 KiB
 
-	obj, err := client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = obj.Close() }()
-	return io.ReadAll(io.LimitReader(obj, maxBytes))
+	ctx, cancel := context.WithTimeout(ctx, smallReadTimeout)
+	defer cancel()
+	err = readObject(ctx, client, bucket, key, func(r io.Reader) (err error) {
+		body, err = io.ReadAll(io.LimitReader(r, maxBytes))
+		return err
+	})
+	return body, err
 }

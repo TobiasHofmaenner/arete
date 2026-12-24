@@ -1,4 +1,22 @@
-{{- if and .Values.prometheus.enable .Values.prometheus.rules.enable }}
+{{- /*
+Every alert about a repository reads its metric through this template. The
+series of arete end for a moment when the manager restarts, and come back with
+other labels when its pod is replaced. Either would start "for" again, so that
+a manager that restarts now and then would keep the alerts silent for ever.
+
+  - last_over_time bridges a gap of up to 15 minutes. A longer one is reported
+    by AreteNotRunning.
+  - "without" removes the labels that belong to the pod, and no others: a label
+    that names the cluster keeps repositories of the same name apart. Of the old
+    and the new pod "max" takes the better value, so that a condition corrected
+    in between does not alert.
+
+The price: when a BackupRepository is deleted, its alerts last for 15 minutes.
+*/ -}}
+{{- define "arete.lasting" -}}
+max without (pod, instance, node) (last_over_time({{ . }}[15m]))
+{{- end -}}
+{{- if .Values.prometheus.rules.enable }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -14,11 +32,49 @@ spec:
   - name: arete.health
     interval: 1m
     rules:
+    # arete itself is gone. All its series end with it, so every other alert
+    # here falls silent, and one that was firing resolves. The first metric is
+    # exported for each controller as soon as it runs, with or without a
+    # BackupRepository, so a new installation does not alert. The controller
+    # name is one that only arete has. The second metric is for a Prometheus
+    # that keeps only metrics named arete_*.
+    #
+    # Two minutes without either within ten count as "gone", for 20 minutes in
+    # a row. A manager that crashes again and again comes back for a moment each
+    # time, which would restart a plain "for". A restart, a node that fails or
+    # a single failed scrape do not last that long, and the alerts below bridge
+    # them.
+    #
+    # absent() sees all clusters together: a Prometheus that collects several
+    # of them only notices when arete is gone everywhere.
+    - alert: AreteNotRunning
+      expr: |
+        count_over_time(
+          absent(
+            controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional"}
+            or arete_condition_state
+          )[10m:1m]
+        ) >= 2
+      for: 20m
+      labels:
+        severity: critical
+      annotations:
+        summary: "arete is not running, so nobody checks the backups"
+        description: |
+          For 20 minutes the metrics of arete's controllers have been missing or
+          have disappeared again and again. Until this is resolved the other
+          alerts of arete are silent, and an alert about a repository that
+          resolved in this time says nothing about its backups. Either the
+          manager does not run, keeps restarting or does not get the leader
+          election lease (kubectl get pods -A -l app.kubernetes.io/name=arete),
+          or Prometheus cannot read its metrics.
+
     # The most direct alert: any BR's overall Health rolled up to False.
     # 1h gives one E1 cycle (probeInterval defaults to 10m) several
     # chances to clear before paging.
     - alert: AreteBackupRepositoryUnhealthy
-      expr: arete_condition_state{condition="Healthy"} == 0
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="Healthy"}` }} == 0
       for: 1h
       labels:
         severity: critical
@@ -33,7 +89,8 @@ spec:
     # repository whose state arete cannot determine for hours is not known
     # to be safe. The alerts above and below only fire on False (0).
     - alert: AreteBackupRepositoryStateUnknown
-      expr: arete_condition_state{condition="Healthy"} == -1
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="Healthy"}` }} == -1
       for: 2h
       labels:
         severity: warning
@@ -44,18 +101,14 @@ spec:
           for over 2h: arete can neither confirm nor refute that its backups are
           safe. Inspect: kubectl describe br {{`{{ $labels.br }}`}}
 
-    # A single validation level without a current answer: its Job could not
-    # be created, its pod did not start, the validator was killed or ran into
-    # its deadline, its last result expired, or the location changed and was
-    # not validated yet. The reason of the condition says which. Two hours
+    # A single validation level without a current answer: there never was a
+    # result, the last good one expired or is in doubt, or the location changed.
+    # The reason of the condition says why no run gave a new one. Two hours
     # leave room for the first runs of a new repository, which wait for each
-    # other and for those of other repositories. Aggregated without the pod label, so a restart of the
-    # controller does not start the two hours again.
+    # other and for those of other repositories.
     - alert: AreteValidationWithoutResult
       expr: |
-        max by (br, format, condition) (
-          arete_condition_state{condition=~"MetadataValid|BackupComplete|SampledIntegrityValid|FullRetrievalCompleted"}
-        ) == -1
+        {{ include "arete.lasting" `arete_condition_state{condition=~"MetadataValid|BackupComplete|SampledIntegrityValid|FullRetrievalCompleted"}` }} == -1
       for: 2h
       labels:
         severity: critical
@@ -70,7 +123,8 @@ spec:
 
     # E1 reachability. False here means we can't even talk to S3.
     - alert: AreteRepositoryUnreachable
-      expr: arete_condition_state{condition="Reachable"} == 0
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="Reachable"}` }} == 0
       for: 30m
       labels:
         severity: critical
@@ -85,7 +139,8 @@ spec:
     # contract). False here means the most recent backup violates its
     # own staleness budget.
     - alert: AreteBackupStale
-      expr: arete_condition_state{condition="BackupCurrent"} == 0
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="BackupCurrent"}` }} == 0
       for: 1h
       labels:
         severity: critical
@@ -97,15 +152,21 @@ spec:
           equivalent) likely stopped writing. arete only observes;
           fix the producer.
 
-    # The three alerts below mean that a validator ran and rejected the
-    # repository. A validator that could not run is reported by
-    # AreteValidationWithoutResult instead.
+    # The alerts below for E2, E3 and E4 mean that a validator ran to its end and
+    # failed while arete itself could read from the store. A validator that gave
+    # no answer is reported by AreteValidationWithoutResult instead.
+    #
+    # A short fault that only the validator met looks the same. arete repeats a
+    # rejected E2 or E3 after ten minutes. One hour covers that pause, the next
+    # probe and a run up to the deadline of its Job (30 minutes), so a fault that
+    # the first repeat corrects does not alert.
     #
     # E2 metadata validation failure — sentinel parsing or backup-list
     # broke. Often a producer/consumer version skew.
     - alert: AreteMetadataValidationFailing
-      expr: arete_condition_state{condition="MetadataValid"} == 0
-      for: 30m
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="MetadataValid"}` }} == 0
+      for: 1h
       labels:
         severity: warning
       annotations:
@@ -119,7 +180,8 @@ spec:
     # The newest wal-g base backup lacks files or WAL. Uploads in progress are
     # already tolerated by arete itself and do not make the condition False.
     - alert: AreteBackupIncomplete
-      expr: arete_condition_state{condition="BackupComplete"} == 0
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="BackupComplete"}` }} == 0
       for: 30m
       labels:
         severity: critical
@@ -135,8 +197,9 @@ spec:
     # or fetched. This is the strongest signal short of a real DR
     # that backups aren't restorable.
     - alert: AreteSampledRetrievalFailing
-      expr: arete_condition_state{condition="SampledIntegrityValid"} == 0
-      for: 30m
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="SampledIntegrityValid"}` }} == 0
+      for: 1h
       labels:
         severity: critical
       annotations:
@@ -147,11 +210,13 @@ spec:
           backups. Treat as a DR-grade incident: check encryption
           keys, S3 read permissions, and the latest E3 Job's logs.
 
-    # E4 full retrieval failure — full restore-grade read broke. Even
-    # more direct than E3.
+    # E4 full retrieval failure: a full restore-grade read broke. Even more
+    # direct than E3. It alerts at once: a scheduled run is repeated only after a
+    # day, one started by hand not at all, and the Job with its log is deleted ten
+    # minutes after its end.
     - alert: AreteFullRetrievalFailing
-      expr: arete_condition_state{condition="FullRetrievalCompleted"} == 0
-      for: 30m
+      expr: |
+        {{ include "arete.lasting" `arete_condition_state{condition="FullRetrievalCompleted"}` }} == 0
       labels:
         severity: critical
       annotations:
@@ -160,26 +225,25 @@ spec:
           arete's full-retrieval validator is failing on
           {{`{{ $labels.br }}`}}. Inspect the latest E4 Job in the
           namespace of the credentials Secret, within ten minutes of its end.
+          A short fault that only the validator met, such as a connection that
+          broke, is reported in the same way. To find out, repeat the run (it
+          downloads the whole backup):
+          kubectl annotate br {{`{{ $labels.br }}`}} arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
 
   - name: arete.freshness
     interval: 1m
     rules:
     # The last good result of a level has expired. arete exports the time at
     # which that happens (last success + the level's interval + an allowance
-    # for the run itself and the queue), and Prometheus compares it with the
-    # clock. That also works when arete no longer reconciles the repository
-    # and its conditions stay at their last value, so this alert does not
-    # depend on any other signal from arete. It follows the interval of each
-    # repository and covers every level that has one; an E4 started by hand
-    # does not expire.
-    #
-    # `max by` collapses across pod labels: during a restart of the
-    # controller the old pod's series are still there for a few minutes.
+    # for the run itself, the queue and one repetition), and Prometheus
+    # compares it with the clock. That also works when arete no longer reconciles the repository
+    # and its conditions stay at their last value. It does not work when the
+    # manager is gone, because the series ends with it: see AreteNotRunning.
+    # It follows the interval of each repository and covers every level that
+    # has one; an E4 started by hand does not expire.
     - alert: AreteValidationStopped
       expr: |
-        max by (br, format, level) (
-          arete_validation_valid_until_timestamp_seconds
-        ) < time()
+        {{ include "arete.lasting" "arete_validation_valid_until_timestamp_seconds" }} < time()
       for: 15m
       labels:
         severity: critical
@@ -200,7 +264,8 @@ spec:
     # there is no complete listing at all; "for" leaves time for the first
     # one, since repositories are listed one after the other.
     - alert: AreteInventoryOutdated
-      expr: time() - arete_inventory_timestamp_seconds > 48 * 3600
+      expr: |
+        time() - {{ include "arete.lasting" "arete_inventory_timestamp_seconds" }} > 48 * 3600
       for: 6h
       labels:
         severity: warning
@@ -209,40 +274,47 @@ spec:
         description: |
           The last complete listing of {{`{{ $labels.br }}`}} is more than two
           days old, or there has never been one. Look for "full listing
-          failed" in the controller log; a listing that takes longer than
-          ten minutes is aborted. If listings succeed and
+          failed" in the controller log; a listing is aborted after ten
+          minutes, or when the store sends nothing for two. If listings succeed and
           status.observedInventory has no observedAt, the installed CRD is
           older than the controller.
 
     # A validation is due and waits for its turn. The usual cause is the
     # cluster-wide limit on validation Jobs, which delays runs but must never
-    # hide that they do not happen. Two hours is far more than a queue should
+    # hide that they do not happen. Two hours are far more than a queue should
     # take, since every Job is stopped after 30 minutes (E4: one hour).
     #
     # The last result is still valid when this fires. It expires soon after:
     # the same two hours are part of the allowance behind
     # AreteValidationStopped (acceptedWait in the code; keep them in step).
     #
-    # The two reasons left out have their own alerts: StartFailed makes the
-    # condition Unknown or keeps it False (AreteValidationWithoutResult and
-    # the alerts per level), CredentialsUnavailable makes the repository
-    # unreachable (AreteRepositoryUnreachable).
+    # The three reasons left out have their own alerts: StartFailed makes the
+    # condition Unknown once the last result has expired
+    # (AreteValidationWithoutResult), CredentialsUnavailable and S3Unreachable make the
+    # repository unreachable (AreteRepositoryUnreachable).
     #
     # The metric is the time the run became due, not a duration, so the alert
     # also fires while the controller hangs.
+    #
+    # Aggregated without the reason, which can change from probe to probe (an
+    # E3 run of a wal-g repository waits for a slot and for a listing). With it
+    # every change would start "for" again. The annotation looks it up.
+    #
+    # The series ends when the run starts, and is seen for 15 minutes more. "for"
+    # is longer than that, so a run that started in time does not alert.
     - alert: AreteValidationWaiting
       expr: |
-        time() - max by (br, format, level, reason) (
-          arete_validation_waiting_since_timestamp_seconds{reason=~"LimitReached|RepositoryBusy|ListingPending"}
+        time() - max without (reason) (
+          {{ include "arete.lasting" `arete_validation_waiting_since_timestamp_seconds{reason=~"LimitReached|RepositoryBusy|ListingPending"}` }}
         ) > 2 * 3600
-      for: 15m
+      for: 30m
       labels:
         severity: warning
       annotations:
         summary: "BackupRepository {{`{{ $labels.br }}`}} {{`{{ $labels.level }}`}} is overdue and does not start"
         description: |
           The {{`{{ $labels.level }}`}} validation of {{`{{ $labels.br }}`}} has been due for
-          {{`{{ $value | humanizeDuration }}`}}. Reason: {{`{{ $labels.reason }}`}}.
+          {{`{{ $value | humanizeDuration }}`}}. Reason: {{`{{ range $i, $s := printf "count by (reason) (arete_validation_waiting_since_timestamp_seconds{br=%q, level=%q})" $labels.br $labels.level | query }}{{ if $i }}, {{ end }}{{ $s.Labels.reason }}{{ end }}`}}.
           LimitReached: too many repositories for the limit
           (chart value validationJobs.maxConcurrent), or Jobs that do not end.
           RepositoryBusy: another validation of the same repository runs.
@@ -254,17 +326,17 @@ spec:
     #
     # The 30d quantile is precomputed in the arete.precompute group
     # (interval 1h) so this alert reads from a recording rule rather
-    # than scanning 30 days of TSDB on every minute. Without that
-    # split, the [30d] window query reads ~all of Prometheus storage
-    # every minute and can sustain 100+ MiB/s of disk I/O alone.
+    # than scanning 30 days of samples every minute, which would be a
+    # constant load on the storage of Prometheus. Prometheus looks back only
+    # five minutes for a sample, so an hourly one is read with last_over_time.
     - alert: AreteE4ThroughputRegressed
       expr: |
         (
-          arete_e4_throughput_bytes_per_sec
+          {{ include "arete.lasting" "arete_e4_throughput_bytes_per_sec" }}
           /
-          arete:e4_throughput_bytes_per_sec:quantile50_30d
+          last_over_time(arete:e4_throughput_bytes_per_sec:quantile50_30d[2h])
         ) < 0.7
-        and arete_e4_throughput_bytes_per_sec > 0
+        and {{ include "arete.lasting" "arete_e4_throughput_bytes_per_sec" }} > 0
       for: 1h
       labels:
         severity: warning
@@ -284,6 +356,11 @@ spec:
   - name: arete.precompute
     interval: 1h
     rules:
+    # The pod is aggregated away before the median. With it, the history would
+    # start again with every new pod, and a slow value would become the median.
     - record: arete:e4_throughput_bytes_per_sec:quantile50_30d
-      expr: quantile_over_time(0.5, arete_e4_throughput_bytes_per_sec[30d])
+      expr: |
+        quantile_over_time(0.5, (
+          {{ include "arete.lasting" "arete_e4_throughput_bytes_per_sec" }}
+        )[30d:1h])
 {{- end }}

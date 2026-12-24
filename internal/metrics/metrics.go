@@ -37,8 +37,8 @@ const (
 var (
 	// ValidationRunsTotal counts completed E2/E3/E4 Jobs by outcome.
 	// Labels: br, format, level (e2|e3|e4), result: success, failure (the
-	// validator rejected the repository) or incomplete (it was stopped before
-	// it gave an answer).
+	// validator rejected the repository) or incomplete (it never started, or was
+	// stopped before it gave an answer).
 	ValidationRunsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "arete_validation_runs_total",
@@ -163,7 +163,8 @@ var (
 	// while the validation waits. A timestamp, unlike a duration, keeps
 	// growing older when the controller itself stops.
 	// Labels: br, format, level (e2|e3|e4), reason (LimitReached|
-	// RepositoryBusy|ListingPending|StartFailed|CredentialsUnavailable).
+	// RepositoryBusy|ListingPending|StartFailed|CredentialsUnavailable|
+	// S3Unreachable).
 	ValidationWaitingSince = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "arete_validation_waiting_since_timestamp_seconds",

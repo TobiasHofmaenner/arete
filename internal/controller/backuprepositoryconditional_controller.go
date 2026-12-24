@@ -60,6 +60,9 @@ const (
 type BackupRepositoryConditionalReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// APIReader reads from the API server, past the cache. When nil, Client is
+	// used. See confirmEmpty.
+	APIReader client.Reader
 }
 
 // finalizers update: as for BackupRepository, needed to set an owner reference
@@ -89,6 +92,11 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	if err := r.Get(ctx, req.NamespacedName, &brc); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if !brc.DeletionTimestamp.IsZero() {
+		// Its child is being deleted with it. Applying the manifest now would
+		// create the child again.
+		return ctrl.Result{}, nil
+	}
 
 	patch := client.MergeFrom(brc.DeepCopy())
 	brc.Status.ObservedGeneration = brc.Generation
@@ -114,16 +122,33 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		aretev1alpha1.BRConditionalBackupRepositoryFound, metav1.ConditionTrue,
 		aretev1alpha1.BRConditionalReasonOK, fmt.Sprintf("resolved %q", br.Name))
 
-	// 2. Derive state and pick variant.
+	// Kept here as well, because the BackupRepository can be created again.
+	if seen := br.Status.ObservedBackupLocation; seen != "" && seen == br.Status.ObservedLocation {
+		brc.Status.ObservedBackupLocation = seen
+	}
+
+	// 2. Derive state and pick variant. The first decision needs a status that
+	// describes the repository in the current spec. "Empty" always needs more
+	// than that, because it leads to an initialisation that cannot be undone.
 	state := deriveBRState(&br)
+	var refused *refusal
+	switch {
+	case state == brStateEmpty:
+		refused = emptyRefusedByStatus(&brc, &br, time.Now())
+	case brc.Status.Decided == "":
+		refused = outdatedStatus(&br)
+	}
+	if refused != nil {
+		return ctrl.Result{}, r.refuse(ctx, &brc, patch, refused)
+	}
 	brc.Status.ObservedRepositoryState = string(state)
 
 	// Preserve last decision through transient observability gaps.
 	//
 	// `degraded` here is a rollup that fires whenever Healthy != True —
 	// including the case where Healthy is Unknown because the BR's
-	// credentials Secret briefly disappeared (e.g. a DR drill that
-	// destroys the tenant namespace and then recreates it). In that
+	// credentials Secret briefly disappeared (e.g. because its
+	// namespace is deleted and then recreated). In that
 	// scenario flipping the BRC's decision to whenDegraded would tear
 	// down the very recovery path we need to bring the namespace back
 	// up. Hold the line on the prior decision until the BR reports a
@@ -150,11 +175,11 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 
 	// Without a prior decision there is nothing to hold on to, but a result
 	// that merely lapsed (too old, not renewable right now, or from another
-	// location) is no reason to pick whenDegraded either, nor is a base backup
-	// that could not be checked yet because its last WAL segment is still on
-	// its way: arete checks such a repository again on its own, and an
-	// irreversible choice between restoring and initialising must not depend on
-	// that timing. Wait; the BackupRepository watch brings the next state here.
+	// location) is no reason to pick whenDegraded either, nor is a full
+	// retrieval whose result was lost, nor a base backup whose completeness is
+	// not known: arete checks such a repository again, and an irreversible
+	// choice between restoring and initialising must not depend on that timing.
+	// Wait; the BackupRepository watch brings the next state here.
 	if state == brStateDegraded && isHealthyUnknown(&br) && provenResultLapsed(&br) {
 		r.setBRConditionalCondition(&brc,
 			aretev1alpha1.BRConditionalDecided, metav1.ConditionFalse,
@@ -233,7 +258,16 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 	}
 
-	// 7. Server-side apply with a stable field manager. Force=true so
+	// 7. The last look before the point of no return, on every apply: the
+	//    child may have been deleted since an earlier one.
+	note := ""
+	if state == brStateEmpty {
+		if note, refused = r.confirmEmpty(ctx, &brc, &br); refused != nil {
+			return ctrl.Result{}, r.refuse(ctx, &brc, patch, refused)
+		}
+	}
+
+	// 8. Server-side apply with a stable field manager. Force=true so
 	//    re-reconciles after a manifest edit overwrite previous fields
 	//    owned by us. The ApplyConfigurationFromUnstructured helper
 	//    converts our parsed unstructured.Unstructured into the typed
@@ -263,7 +297,7 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 		return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 	}
 
-	// 8. Success — record decision + applied-ref.
+	// 9. Success: record decision + applied-ref.
 	now := metav1.Now()
 	brc.Status.Decided = slot
 	brc.Status.DecidedAt = &now
@@ -280,7 +314,7 @@ func (r *BackupRepositoryConditionalReconciler) Reconcile(
 	r.setBRConditionalCondition(&brc,
 		aretev1alpha1.BRConditionalDecided, metav1.ConditionTrue,
 		aretev1alpha1.BRConditionalReasonOK,
-		fmt.Sprintf("variant %q applied for state %q", slot, state))
+		fmt.Sprintf("variant %q applied for state %q%s", slot, state, note))
 
 	return ctrl.Result{}, r.Status().Patch(ctx, &brc, patch)
 }
@@ -300,6 +334,9 @@ const (
 // freshly-created repo with zero objects routes to whenEmpty rather
 // than whenDegraded (which it would technically be — Healthy=Unknown
 // because no E2 has run yet).
+//
+// "Empty" is only what the status says. Whether it may be acted on is decided
+// in empty_repository.go.
 func deriveBRState(br *aretev1alpha1.BackupRepository) brState {
 	// Empty: no successful backup AND no objects yet. Catches the
 	// fresh-tenant scenario unambiguously.
@@ -316,21 +353,23 @@ func deriveBRState(br *aretev1alpha1.BackupRepository) brState {
 	return brStateDegraded
 }
 
-// isHealthyUnknown reports whether the BR's Healthy condition is
-// explicitly Unknown (vs True, False, or absent). Used to distinguish
-// "we don't know yet" from "we know it's broken" at the BRC level — the
-// former is preserved through, the latter routed via whenDegraded.
+// isHealthyUnknown reports whether the BackupRepository has no verdict: its
+// Healthy condition is Unknown, or absent because the object has just been
+// created (again) and was not probed yet.
 func isHealthyUnknown(br *aretev1alpha1.BackupRepository) bool {
 	c := apimeta.FindStatusCondition(br.Status.Conditions, aretev1alpha1.ConditionHealthy)
-	return c != nil && c.Status == metav1.ConditionUnknown
+	return c == nil || c.Status == metav1.ConditionUnknown
 }
+
+// slotHealthy is the slot name of whenHealthy, as recorded in status.decided.
+const slotHealthy = "whenHealthy"
 
 // pickVariant returns the variant slot matching the state, plus the
 // slot's name (for status reporting).
 func pickVariant(spec aretev1alpha1.BackupRepositoryConditionalSpec, state brState) (*aretev1alpha1.VariantSpec, string) {
 	switch state {
 	case brStateHealthy:
-		return spec.WhenHealthy, "whenHealthy"
+		return spec.WhenHealthy, slotHealthy
 	case brStateEmpty:
 		return spec.WhenEmpty, "whenEmpty"
 	case brStateDegraded:

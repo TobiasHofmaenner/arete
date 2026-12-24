@@ -6,6 +6,30 @@ name: Release
 #
 # The name of this file is part of the signature identity that users verify
 # (see README.md). Do not rename it.
+#
+# A version exists for users as soon as an image or the chart has the version
+# as its tag. Two rules follow. The tag comes last, when everything else about
+# the artifact is done, and it never moves. What a failure leaves behind, and
+# what "Re-run failed jobs" does then:
+#
+#   verify-tag, checks    Nothing is published. Runs again.
+#   image, chart
+#     before the push     Nothing is published. Runs again.
+#     push to signature   The artifact is in the registry without a tag, signed
+#     check               or not. No version leads to it. It is built again and
+#                         gets another digest, the old one stays unused.
+#     tag                 If the version tag was not set, as before. If it was,
+#                         the version is complete: signed, attested and with its
+#                         final digest. The rerun finds it, checks the signature,
+#                         builds nothing and sets the tags that are missing.
+#   one image of the two  The chart, which refers to both, is not published. Only
+#                         the image that failed or was cancelled runs again.
+#   github-release        Images and chart are published. The release is created,
+#                         unless it exists.
+#
+# "Re-run all jobs", or the same tag pushed again, stops in verify-tag once
+# something is published. If a rerun cannot succeed, release a new version. Do
+# not rerun an old release after a newer one: "latest" would move back.
 on:
   push:
     tags:
@@ -31,9 +55,7 @@ env:
   HELM_VERSION: v4.3.3
 
 jobs:
-  # A published version never changes: users pin and verify it. Stop before
-  # anything is built if this tag cannot become a new version. After a partial
-  # failure use "Re-run failed jobs", which does not repeat this check.
+  # Stop before anything is built if this tag cannot become a new version.
   verify-tag:
     name: Verify tag
     runs-on: ubuntu-24.04
@@ -80,17 +102,11 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           for name in arete arete-validator-walg charts/arete; do
-            repository="${OWNER}/${name}"
-            token=$(curl -fsS --retry 3 "https://${REGISTRY}/token?scope=repository:${repository}:pull" | jq -r .token)
-            status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
-              -H "Authorization: Bearer ${token}" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
-              "https://${REGISTRY}/v2/${repository}/manifests/${VERSION}")
-            case "${status}" in
-              404) echo "${repository}:${VERSION} is free" ;;
-              200) echo "::error::${repository}:${VERSION} is already published"; exit 1 ;;
-              *) echo "::error::cannot check ${repository}:${VERSION}, registry answered ${status}"; exit 1 ;;
-            esac
+            digest=$(hack/published-digest.sh "${REGISTRY}/${OWNER}/${name}" "${VERSION}")
+            if [[ -n "${digest}" ]]; then
+              echo "::error::${name}:${VERSION} is already published (${digest})"
+              exit 1
+            fi
           done
 
   # The same checks as on a pull request, on exactly the tagged commit.
@@ -121,7 +137,8 @@ jobs:
       contents: read
 
   # The image is pushed without a tag, then started, scanned, signed and
-  # attested by its digest. Only the last step gives it its tags.
+  # attested by its digest. Only the last step gives it its tags. See the top of
+  # this file for what a failure leaves behind.
   image:
     name: Publish ${{ matrix.image }}
     needs: [verify-tag, lint, test, e2e, test-chart, govulncheck]
@@ -165,6 +182,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # verify-tag found the version free, so one that exists now is the work of
+      # an earlier attempt of this run. It is complete, because the tag comes
+      # last. Building it again would give the same version another digest.
+      - name: Look for the version from an earlier attempt
+        id: published
+        run: |
+          digest=$(hack/published-digest.sh "${REPOSITORY}" "${VERSION}")
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
       # "latest" is added by itself, except for prereleases.
       - name: Compute image metadata
         id: meta
@@ -181,6 +207,7 @@ jobs:
       # therefore covered by the signature.
       - name: Build and push by digest
         id: build
+        if: steps.published.outputs.digest == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
@@ -193,12 +220,14 @@ jobs:
           outputs: type=image,name=${{ env.REPOSITORY }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Start the image
+        if: steps.published.outputs.digest == ''
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: hack/check-image.sh "${KIND}" "${REPOSITORY}@${DIGEST}" "${VERSION}"
 
       # Same rule as in images.yml.
       - name: Scan the image for known vulnerabilities
+        if: steps.published.outputs.digest == ''
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ env.REPOSITORY }}@${{ steps.build.outputs.digest }}
@@ -207,11 +236,13 @@ jobs:
           output-format: table
 
       - name: Sign the image
+        if: steps.published.outputs.digest == ''
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "${REPOSITORY}@${DIGEST}"
 
       - name: Attest the build provenance
+        if: steps.published.outputs.digest == ''
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REPOSITORY }}
@@ -220,24 +251,44 @@ jobs:
           # Storage records exist for organizations only.
           create-storage-record: false
 
+      # As users do it (see README.md). It also stops a rerun when the version
+      # that exists does not come from this workflow and this tag.
+      - name: Check the signature
+        env:
+          DIGEST: ${{ steps.published.outputs.digest || steps.build.outputs.digest }}
+        run: |
+          cosign verify "${REPOSITORY}@${DIGEST}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}"
+
       - name: Tag the image
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.published.outputs.digest || steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          args=()
-          while IFS= read -r tag; do args+=(--tag "${tag}"); done <<< "${TAGS}"
-          docker buildx imagetools create "${args[@]}" "${REPOSITORY}@${DIGEST}"
-          # The tag must point to the digest that was signed, not to a copy.
-          tagged=$(docker buildx imagetools inspect "${REPOSITORY}:${VERSION}" --format '{{ .Manifest.Digest }}')
-          test "${tagged}" = "${DIGEST}"
+          # The version first: once it exists, a rerun keeps this digest and
+          # sets the tags that are missing.
+          docker buildx imagetools create --tag "${REPOSITORY}:${VERSION}" "${REPOSITORY}@${DIGEST}"
+          # It must point to the digest that was signed, not to a copy.
+          test "$(hack/published-digest.sh "${REPOSITORY}" "${VERSION}")" = "${DIGEST}"
+          while IFS= read -r tag; do
+            docker buildx imagetools create --tag "${tag}" "${REPOSITORY}@${DIGEST}"
+          done <<< "${TAGS}"
 
-  # Last, because the chart refers to both images by version.
+  # Last, because the chart refers to both images by version. The steps follow
+  # the same order as for the images.
   chart:
     name: Publish chart
     needs: [verify-tag, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    services:
+      # helm can only push a chart together with its version tag. It pushes to
+      # this registry on the runner, and the result is copied by digest.
+      registry:
+        image: registry:3.1.4@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports:
+          - 5000:5000
     permissions:
       contents: read
       packages: write
@@ -262,7 +313,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Helm and cosign read the credentials that this action stores for docker.
+      # cosign and skopeo read the credentials that this action stores for docker.
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -270,33 +321,62 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # As in the image job.
+      - name: Look for the version from an earlier attempt
+        id: published
+        run: |
+          digest=$(hack/published-digest.sh "${REPOSITORY}" "${VERSION}")
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
       # Sets version and appVersion in Chart.yaml to the tag.
       - name: Package chart
+        if: steps.published.outputs.digest == ''
         run: |
           helm package dist/chart \
             --version "${VERSION}" \
             --app-version "${VERSION}" \
             --destination "${RUNNER_TEMP}"
 
-      - name: Push chart
+      - name: Push the chart by digest
         id: push
+        if: steps.published.outputs.digest == ''
         run: |
-          helm push "${RUNNER_TEMP}/arete-${VERSION}.tgz" "oci://${REPOSITORY%/arete}" 2>&1 | tee "${RUNNER_TEMP}/push.log"
+          helm push --plain-http "${RUNNER_TEMP}/arete-${VERSION}.tgz" oci://localhost:5000 2>&1 | tee "${RUNNER_TEMP}/push.log"
           digest=$(grep -oE 'sha256:[0-9a-f]{64}' "${RUNNER_TEMP}/push.log" | head -n 1)
+          skopeo copy --preserve-digests --src-tls-verify=false \
+            "docker://localhost:5000/arete@${digest}" "docker://${REPOSITORY}@${digest}"
           echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
 
       - name: Sign the chart
+        if: steps.published.outputs.digest == ''
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "${REPOSITORY}@${DIGEST}"
 
       - name: Attest the build provenance
+        if: steps.published.outputs.digest == ''
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REPOSITORY }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+
+      # As in the image job.
+      - name: Check the signature
+        env:
+          DIGEST: ${{ steps.published.outputs.digest || steps.push.outputs.digest }}
+        run: |
+          cosign verify "${REPOSITORY}@${DIGEST}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}"
+
+      - name: Tag the chart
+        env:
+          DIGEST: ${{ steps.published.outputs.digest || steps.push.outputs.digest }}
+        run: |
+          skopeo copy --preserve-digests "docker://${REPOSITORY}@${DIGEST}" "docker://${REPOSITORY}:${VERSION}"
+          test "$(hack/published-digest.sh "${REPOSITORY}" "${VERSION}")" = "${DIGEST}"
 
   github-release:
     name: Create GitHub release
@@ -317,6 +397,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Exists if an earlier attempt created it and did not get the answer.
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then exit 0; fi
           awk -v heading="## [${VERSION}]" '
             index($0, "## [") == 1 { found = (index($0, heading) == 1); next }
             /^\[[^]]+\]: / { next }

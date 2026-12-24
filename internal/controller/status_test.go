@@ -190,6 +190,27 @@ func TestComputeBackupCurrent_LagBoundaryIsInclusive(t *testing.T) {
 	}
 }
 
+// A backup dated in the future would stay current until then, however old it
+// is. Its age is not known, which is no proof that it is too old.
+func TestComputeBackupCurrent_TimeInTheFuture(t *testing.T) {
+	for ahead, want := range map[time.Duration]metav1.ConditionStatus{
+		2 * time.Minute:      metav1.ConditionTrue, // clocks are never exactly equal
+		10 * time.Minute:     metav1.ConditionUnknown,
+		365 * 24 * time.Hour: metav1.ConditionUnknown,
+	} {
+		br := testRepository(mtime(t2.Add(ahead)))
+		got := computeBackupCurrent(br, t2)
+		if got.Status != want || want == metav1.ConditionUnknown && got.Reason != aretev1alpha1.ReasonBackupTimeInFuture {
+			t.Errorf("%s ahead: got %s/%s, want %s", ahead, got.Status, got.Reason, want)
+		}
+		// For the decision between "restore" and "initialise" it is a backup.
+		setCond(br, aretev1alpha1.ConditionBackupCurrent, got)
+		if state := deriveBRState(br); state == brStateEmpty {
+			t.Errorf("%s ahead: the repository counts as empty", ahead)
+		}
+	}
+}
+
 func TestComputeSizeWithinBudget(t *testing.T) {
 	budget := resource.MustParse("10Gi")
 	br := testRepository(nil)

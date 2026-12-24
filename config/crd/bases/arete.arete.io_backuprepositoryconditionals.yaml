@@ -43,9 +43,9 @@ spec:
       openAPIV3Schema:
         description: |-
           BackupRepositoryConditional materializes one of three variant
-          manifests based on the live state of a referenced BackupRepository.
-          See ADR-023 for the bootstrap-mode-style use case (cnpg recovery vs
-          initdb).
+          manifests based on the live state of a referenced BackupRepository, for
+          example a cnpg Cluster that restores from the backup if there is one and
+          starts empty if there is none.
         properties:
           apiVersion:
             description: |-
@@ -137,10 +137,18 @@ spec:
                 type: object
               whenEmpty:
                 description: |-
-                  whenEmpty is the variant materialized when the BR has no successful
-                  backups recorded (claimedLastSuccessfulBackup is nil OR
-                  observedInventory.objectCount == 0). Typical use: an initdb-mode
-                  fresh-bootstrap manifest.
+                  whenEmpty is the variant materialized when the repository is new and
+                  empty. Typical use: an initdb-mode fresh-bootstrap manifest. Because
+                  that cannot be undone, it is applied only when all of this holds:
+                    - the status of the BackupRepository says so (no backup, no objects),
+                      is current, describes the location in the current spec and is not
+                      older than this object,
+                    - the store, asked again right before the manifest is applied, holds
+                      no object under the prefix, and no deleted one either as far as the
+                      credentials may list object versions,
+                    - arete never knew of a backup in that repository, as far as the status
+                      of the BackupRepository and of this object say.
+                  Otherwise nothing is applied, and the Decided condition says why.
                   If nil, no resource is applied in this state.
                 properties:
                   manifestRef:
@@ -346,6 +354,14 @@ spec:
                   decidedAt is the timestamp of the most recent successful
                   materialization.
                 format: date-time
+                type: string
+              observedBackupLocation:
+                description: |-
+                  observedBackupLocation is copied from the BackupRepository while that
+                  describes a repository in which it knows of a finished backup, now or
+                  earlier. It is kept here because the BackupRepository can be created
+                  again. If the repository is empty later, its backups were deleted, and
+                  whenEmpty is not applied.
                 type: string
               observedGeneration:
                 description: observedGeneration is the .metadata.generation this status

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -50,7 +51,8 @@ func repositoryLocation(spec aretev1alpha1.BackupRepositorySpec) string {
 const annotationLocation = "arete.arete.io/location"
 
 // jobsAtCurrentLocation returns the Jobs that validate the repository br
-// points at now.
+// points at now, without those that ended in the future and have been read:
+// their times would make them look new every time.
 //
 // Jobs from versions of arete that did not set the annotation count as long
 // as the location never changed: they are still running, or not read yet,
@@ -60,7 +62,8 @@ func jobsAtCurrentLocation(br *aretev1alpha1.BackupRepository, jobs []batchv1.Jo
 	current := make([]batchv1.Job, 0, len(jobs))
 	for i := range jobs {
 		got, recorded := jobs[i].Annotations[annotationLocation]
-		if got == want || (!recorded && br.Status.LocationChangedAt == nil) {
+		if (got == want || (!recorded && br.Status.LocationChangedAt == nil)) &&
+			!slices.Contains(br.Status.ReadFutureJobs, jobs[i].UID) {
 			current = append(current, jobs[i])
 		}
 	}

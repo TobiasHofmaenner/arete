@@ -52,8 +52,8 @@ import (
 
 // ErrCredentialsSecretNotFound is the sentinel returned by
 // resolveCredentials when the referenced Secret does not exist. The
-// Reconcile loop treats this case specially: a brief gap (e.g. during a
-// DR drill where the tenant namespace is being recreated) is tolerated
+// Reconcile loop treats this case specially: a brief gap (e.g. while the
+// Secret's namespace is being recreated) is tolerated
 // for credentialsTransientTolerance before any condition flips.
 var ErrCredentialsSecretNotFound = errors.New("credentials secret not found")
 
@@ -64,12 +64,11 @@ var ErrCredentialsSecretNotFound = errors.New("credentials secret not found")
 var errCredentialsSecretUnreadable = errors.New("credentials secret could not be read")
 
 // credentialsTransientTolerance bounds how long we wait for a missing
-// Secret to reappear before declaring the BR un-Reachable. Exists so a
-// DR drill that briefly destroys the tenant namespace doesn't take down
-// the BR (and via the BRC, all dependent resources). 60s is roughly an
-// order of magnitude longer than the typical Flux re-create window
-// (5-15s) but well below the fastest valid recovery interval. Status
-// conditions are NOT touched within this window — the BR shows last
+// Secret to reappear before declaring the BR un-Reachable. Exists so that
+// recreating the Secret's namespace doesn't take down the BR (and via the
+// BRC, all dependent resources). A deployment tool recreates a Secret
+// within seconds, and 60s is no longer than the shortest probeInterval.
+// Status conditions are NOT touched within this window: the BR shows last
 // known-good values.
 const credentialsTransientTolerance = 60 * time.Second
 
@@ -80,8 +79,9 @@ const credentialsTransientRequeue = 30 * time.Second
 
 // ValidatorImages holds the per-format validator container image
 // references the controller passes to Jobs it spawns for E2-E4. Pinned per
-// arete release via the Helm chart (see ADR-023's always-latest-pinned
-// strategy + forward-compat-canary insight).
+// arete release via the Helm chart, to a current version: a repository that a
+// newer tool can no longer read is then noticed here, before the producer is
+// upgraded.
 type ValidatorImages struct {
 	Walg   string
 	Restic string
@@ -123,6 +123,10 @@ type BackupRepositoryReconciler struct {
 	// probe. In memory only: after a restart it is tried again. When a
 	// successful one was made is in status.observedInventory.
 	lastListings sync.Map
+
+	// unusedListings holds, per BR name, the listing of a wal-g repository made
+	// for an E3 Job that could not be created (value: unusedListing).
+	unusedListings sync.Map
 
 	// walgChecks holds, per BR name, the last completeness check of a wal-g
 	// repository (value: walgCheck). In memory only: after a restart every
@@ -178,13 +182,17 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 	}()
 
+	// Read past the cache. An event of the Job can arrive before the status that
+	// was written for it: the same Job would then be read, counted and reported
+	// a second time, and old conditions would be written back.
 	var br aretev1alpha1.BackupRepository
-	if err := r.Get(ctx, req.NamespacedName, &br); err != nil {
+	if err := r.liveReader().Get(ctx, req.NamespacedName, &br); err != nil {
 		if apierrors.IsNotFound(err) {
 			// BR deleted: drop in-memory state and its metric series, so a
 			// deleted repository does not keep reporting its last values.
 			r.credsTransient.Delete(req.NamespacedName)
 			r.lastListings.Delete(req.Name)
+			r.unusedListings.Delete(req.Name)
 			r.walgChecks.Delete(req.Name)
 			r.legacyClaimsChecked.Delete(req.Name)
 			r.queue.leave(req.Name)
@@ -205,15 +213,16 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		before = br.DeepCopy()
 	}
+	recordKnownBackup(&br, false)
 
-	creds, err := r.resolveCredentials(ctx, &br)
+	creds, err := resolveCredentials(ctx, r.Client, &br)
 	if err != nil {
 		// It cannot validate now, so it must not hold up the queue.
 		r.queue.leave(req.Name)
 
 		// Special-case "Secret transiently missing" so a brief gap (a
-		// few seconds during a DR drill where the tenant namespace is
-		// being torn down + recreated) doesn't flip the BR's status to
+		// few seconds while the Secret's namespace is being torn down
+		// and recreated) doesn't flip the BR's status to
 		// degraded — which would in turn make every dependent BRC flip
 		// its decision and tear apart the recovery path itself. The same
 		// goes for an API server that does not answer the read for a
@@ -272,15 +281,22 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		e4ForceNeeded = !alreadyPostForce
 	}
 
-	// E1 probe (in-process).
-	probe := probeRepository(ctx, br.Spec, creds)
+	// E1 probe (in-process). Reads from the store end some time before the
+	// reconcile does, so that their outcome can still be written to status,
+	// also when it is "could not be read".
+	storeCtx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
+	probe := probeRepository(storeCtx, br.Spec, creds)
+	if !probe.storeAnswered() {
+		br.Status.LastUnreachableAt = new(metav1.Now())
+	}
 
 	// Full listing: made when the inventory is due or when E3 needs a sample,
 	// and at most once per reconcile.
 	known := br.Status.ObservedInventory
 	due := r.inventoryDue(&br, known, time.Now())
 	list := sync.OnceValues(func() (*fullListing, error) {
-		l, err := r.listRepository(ctx, &br, creds, known, due, &probe, forceTS)
+		l, err := r.listRepository(storeCtx, &br, creds, known, due, &probe, forceTS)
 		waiting = waiting || errors.Is(err, errListingQueued)
 		// A listing made for E3 must not announce an empty repository ahead
 		// of the inventory's own schedule: "no objects" decides whether
@@ -293,12 +309,12 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if due && probe.Reachable {
 		_, _ = list() // listRepository logs what went wrong
 	}
-	if r.probeWalg(ctx, &br, creds, &probe, forceTS, time.Now()) {
+	if r.probeWalg(storeCtx, &br, creds, &probe, forceTS, time.Now()) {
 		waiting = true
 	}
 
 	// Validation Jobs (E2 to E4).
-	e2, e3, e4 := r.runValidations(ctx, &br, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
+	e2, e3, e4 := r.runValidations(ctx, &br, creds, probe, list, forceTS, e2ForceNeeded, e3ForceNeeded, e4ForceNeeded)
 
 	// Honor the force annotation in status once every forced level
 	// has produced a verified-after-force result. This is a strict
@@ -326,6 +342,15 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	// The status holds the started run now, so the request is no longer needed.
+	// Removing it earlier would lose both if the status could not be written. If
+	// this fails, the annotation stays and is honored by the result of the run.
+	if e4.startedByForce {
+		if err := r.clearForceE4Annotation(ctx, &br); err != nil {
+			log.Error(err, "clear force-e4 annotation")
+		}
+	}
+
 	publishWaits(&br, map[string]*validationWait{
 		labelLevelE2: e2.wait, labelLevelE3: e3.wait, labelLevelE4: e4.wait,
 	})
@@ -334,9 +359,15 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 // requeueAfter returns when to look at the repository again: after the probe
-// interval, or earlier when a level waits for its validator to start.
+// interval, or earlier when a level waits for its validator to start or
+// becomes due.
 func requeueAfter(br *aretev1alpha1.BackupRepository, levels ...levelOutcome) time.Duration {
 	next := br.Spec.ProbeInterval.Duration
+	for _, l := range validationLevels(br) {
+		if at, ok := l.dueAt(); ok && time.Until(at) > 0 {
+			next = min(next, time.Until(at)+time.Second)
+		}
+	}
 	for _, out := range levels {
 		if out.recheckAfter > 0 {
 			next = min(next, out.recheckAfter)
@@ -391,29 +422,62 @@ func (r *BackupRepositoryReconciler) writeStatus(
 //     They contend for the repository lock (restic check takes it
 //     exclusively), so overlapping runs fail each other and would report
 //     a healthy repository as invalid. A level that is due while another
-//     runs starts on a later reconcile, in the order E2, E3, E4.
+//     runs starts on a later reconcile: the one that has been due longest
+//     first (levelOrder), and forced runs in the order E2, E3, E4.
+//
+// p is the probe made in this reconcile. While it cannot reach the store no
+// Job is started, because its validator would fail for the same reason.
 //
 // list provides the full listing E3 of a wal-g repository draws its sample
 // from. force2 to force4 say which levels the force annotations ask for,
 // forceTS is the time in arete.io/force-revalidate.
 func (r *BackupRepositoryReconciler) runValidations(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
+	ctx context.Context, br *aretev1alpha1.BackupRepository, creds S3Credentials, p probeResult, list listFunc,
 	forceTS time.Time, force2, force3, force4 bool,
 ) (e2 e2Outcome, e3 levelOutcome, e4 e4Outcome) {
 	log := logf.FromContext(ctx)
-	busy, err := r.validationJobInFlight(ctx, br)
+	jobs, err := r.listValidationJobs(ctx, r.Client, br, "")
 	if err != nil {
-		// Unknown is treated as busy: better a late run than two at once.
 		log.Error(err, "list validation jobs")
-		busy = true
+	} else {
+		br.Status.ReadFutureJobs = slices.DeleteFunc(br.Status.ReadFutureJobs, func(uid types.UID) bool {
+			return !slices.ContainsFunc(jobs, func(j batchv1.Job) bool { return j.UID == uid })
+		})
 	}
-	e2 = r.processE2(ctx, br, forceTS, force2, !busy)
-	free := !busy && !e2.jobActive && !e2.wait.queued()
-	e3 = r.processE3(ctx, br, list, forceTS, force3, free)
-	free = free && !e3.jobActive && !e3.wait.queued()
-	e4 = r.processE4(ctx, br, force4, free)
+	// Unknown is treated as busy: better a late run than two at once.
+	busy := err != nil || firstActiveJob(jobs) != nil
+	free := !busy && p.Reachable
+	order := []string{labelLevelE2, labelLevelE3, labelLevelE4}
+	if !force2 && !force3 && !force4 {
+		order = levelOrder(br, jobsAtCurrentLocation(br, jobs), time.Now())
+	}
+	for _, level := range order {
+		var out *levelOutcome
+		switch level {
+		case labelLevelE2:
+			e2 = r.processE2(ctx, br, forceTS, force2, free)
+			out = &e2.levelOutcome
+		case labelLevelE3:
+			e3 = r.processE3(ctx, br, list, forceTS, force3, free)
+			out = &e3
+		case labelLevelE4:
+			e4 = r.processE4(ctx, br, force4, free)
+			out = &e4.levelOutcome
+		}
+		free = free && !out.jobActive && !out.wait.queued()
+	}
 	if !e2.wait.queued() && !e3.wait.queued() && !e4.wait.queued() {
 		r.queue.leave(br.Name)
+	}
+	outcomes := []*levelOutcome{&e2.levelOutcome, &e3, &e4.levelOutcome}
+	for i, l := range validationLevels(br) {
+		r.explainRejection(ctx, br, creds, l, outcomes[i])
+		if wait := outcomes[i].wait; wait != nil && !p.Reachable {
+			wait.reason, wait.detail = waitStoreUnreachable, "the probe could not reach the store"
+		}
+		if job := outcomes[i].finishedJob; job != nil && forceTimestampInFuture(jobCompletionTime(job), time.Now()) {
+			br.Status.ReadFutureJobs = append(br.Status.ReadFutureJobs, job.UID)
+		}
 	}
 
 	if !busy && !e4.jobActive {
@@ -516,8 +580,7 @@ func parseForceTimestamp(s string) (time.Time, bool) {
 // clearForceE4Annotation removes the arete.io/force-e4 annotation
 // from the BR after the corresponding Job has been spawned. Best
 // effort: failure is logged at the call site but doesn't abort the
-// reconcile (the annotation will linger and be re-honored on the
-// next cycle — at worst a duplicate Job runs).
+// reconcile.
 func (r *BackupRepositoryReconciler) clearForceE4Annotation(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) error {
@@ -659,16 +722,27 @@ var allConditionTypes = []string{
 const (
 	runSucceeded  = "success"
 	runRejected   = "failure"
-	runIncomplete = "incomplete" // stopped before it gave an answer
+	runIncomplete = "incomplete" // never started, or stopped before it gave an answer
 )
 
-// recordValidationRun bumps the run counter + duration histogram for a
-// finished E2/E3/E4 Job.
-func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, job *batchv1.Job, result string) {
+// recordValidationRun bumps the run counter + duration histogram for the run
+// that finished, if one did. Call it once its result has been written to the
+// status: if that fails, the same Job is read again.
+func recordValidationRun(br *aretev1alpha1.BackupRepository, level string, out levelOutcome) {
+	if out.completedResult == nil {
+		return
+	}
+	result := runIncomplete
+	switch out.completedResult.Status {
+	case metav1.ConditionTrue:
+		result = runSucceeded
+	case metav1.ConditionFalse:
+		result = runRejected
+	}
 	format := string(br.Spec.Format)
 	aretemetrics.ValidationRunsTotal.WithLabelValues(br.Name, format, level, result).Inc()
 
-	if job.Status.StartTime != nil {
+	if job := out.finishedJob; job != nil && job.Status.StartTime != nil {
 		duration := jobCompletionTime(job).Sub(job.Status.StartTime.Time).Seconds()
 		if duration > 0 {
 			aretemetrics.ValidationDurationSeconds.WithLabelValues(br.Name, format, level).Observe(duration)
@@ -688,18 +762,23 @@ type e2Outcome struct {
 type e4Outcome struct {
 	levelOutcome
 	stats *aretev1alpha1.FullRetrievalStatus
+	// unread is when the Job was created whose result has not been read, nil
+	// if there is none (status.fullRetrievalStartedAt).
+	unread *metav1.Time
+	// startedByForce: a Job was created for the arete.io/force-e4 annotation.
+	startedByForce bool
 }
 
 // readJobs learns from a level's Jobs what happened since the last
 // reconcile: whether a run is in progress (and if its validator does not
-// start, why), and the result of a run that finished. ingest reads the
-// output of a Job whose validator gave an answer.
-//
-// It returns the Job whose run was read, nil if there is none.
+// start, why), and the result of a Job that ended. Every Job that ended is an
+// attempt, also if its validator never started: the next one comes after a
+// pause, and other repositories go first. ingest reads the output of a Job
+// whose validator gave an answer.
 func (r *BackupRepositoryReconciler) readJobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, l validationLevel, jobs []batchv1.Job,
 	out *levelOutcome, ingest func(job *batchv1.Job) *metav1.Condition,
-) *batchv1.Job {
+) {
 	if active := firstActiveJob(jobs); active != nil {
 		out.jobActive = true
 		r.inspectActiveJob(ctx, br, l, active, time.Now(), out)
@@ -707,44 +786,30 @@ func (r *BackupRepositoryReconciler) readJobs(
 
 	latest := pickLatestCompletedJob(jobs)
 	if latest == nil {
-		return nil
+		return
 	}
-	completedAt := jobCompletionTime(latest)
+	completedAt := jobEndedAt(latest, time.Now())
 	if l.lastRun != nil && !completedAt.After(l.lastRun.Time) {
-		return nil // already read
+		return // already read
 	}
 
-	result := runSucceeded
 	if !jobSucceeded(latest) {
 		pods, err := r.validatorPods(ctx, latest)
 		if err != nil {
 			// The Job is kept for ten minutes after it finished; ask again soon.
 			logf.FromContext(ctx).Error(err, "read failed validation job")
 			out.recheckAfter = time.Minute
-			return nil
+			return
 		}
-		failure := explainFailedJob(latest, newestOf(pods), apimeta.FindStatusCondition(br.Status.Conditions, l.condition))
-		switch {
-		case failure.rejected:
-			result = runRejected
-		case failure.started:
-			result = runIncomplete
-			out.completedResult = r.noAnswerCondition(ctx, br, l, failure.why)
-		default:
-			// Not a run: nothing was validated and nothing was read from the
-			// store. The level stays due, and starts again once this Job is gone.
-			if failure.why.reason != "" && !out.jobActive {
-				out.notRun = r.noAnswerCondition(ctx, br, l, failure.why)
-			}
-			return nil
+		if why := explainFailedJob(br.Spec.Format, latest, newestOf(pods),
+			apimeta.FindStatusCondition(br.Status.Conditions, l.condition)); why != nil {
+			out.completedResult = r.noAnswerCondition(ctx, br, l, *why)
 		}
 	}
 	if out.completedResult == nil {
 		out.completedResult = ingest(latest)
 	}
-	out.completedAt = &completedAt
-	recordValidationRun(br, l.name, latest, result)
-	return latest
+	out.completedAt, out.finishedJob = &completedAt, latest
 }
 
 // processE2 inspects existing E2 Jobs for this BR, ingests results from
@@ -773,16 +838,15 @@ func (r *BackupRepositoryReconciler) processE2(
 		return cond
 	})
 
-	// Spawn a new Job if due and none currently running. Both checks use
-	// the newest finished run, including one ingested just above: status is
-	// not patched yet, and checking against it re-ran every validation.
-	lastE2 := latestCompletion(br.Status.VerifiedLastValidationAt, jobs)
-	force = force && !levelVerifiedAfter(lastE2, forceTS)
+	// Spawn a new Job if due and none currently running. Both checks count the
+	// run that was read just above.
+	l = l.afterJobs(jobs)
+	force = force && !levelVerifiedAfter(l.lastRun, forceTS)
 	now := time.Now()
-	wanted := force || shouldSpawnE2(br, lastE2, now)
+	wanted := force || l.due(now)
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since := waitingSince(br, l, lastE2, forceTS, now)
+		since := waitingSince(br, l, forceTS, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
 			_, err := r.spawnE2Job(ctx, br)
 			return err
@@ -793,9 +857,8 @@ func (r *BackupRepositoryReconciler) processE2(
 }
 
 // processE3 mirrors processE2 for sampled retrieval. Skipped entirely
-// when the level is not enabled (sampledRetrievalInterval nil) — the
-// SampledIntegrityValid condition stays absent or stale-True from the
-// previous run.
+// when the level is not enabled (sampledRetrievalInterval nil), and
+// SampledIntegrityValid is then removed.
 func (r *BackupRepositoryReconciler) processE3(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, list listFunc,
 	forceTS time.Time, force, allowSpawn bool,
@@ -818,13 +881,13 @@ func (r *BackupRepositoryReconciler) processE3(
 		return r.ingestE3Result(ctx, br, job)
 	})
 
-	lastE3 := latestCompletion(br.Status.VerifiedLastSampledRetrievalAt, jobs)
-	force = force && !levelVerifiedAfter(lastE3, forceTS)
+	l = l.afterJobs(jobs)
+	force = force && !levelVerifiedAfter(l.lastRun, forceTS)
 	now := time.Now()
-	wanted := force || shouldSpawnE3(br, lastE3, now)
+	wanted := force || l.due(now)
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since := waitingSince(br, l, lastE3, forceTS, now)
+		since := waitingSince(br, l, forceTS, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out, func() error {
 			_, err := r.spawnE3Job(ctx, br, list)
 			return err
@@ -852,15 +915,17 @@ func (r *BackupRepositoryReconciler) ingestE3Result(
 	)
 }
 
-// processE4 mirrors processE3 for full retrieval. Skipped entirely when
-// fullRetrievalInterval is nil. Uses LastFullRetrieval.CompletedAt as
-// both the "we already ingested this Job" marker and the "due for
-// another run" anchor — no separate VerifiedLastFullRetrievalAt field.
+// processE4 mirrors processE3 for full retrieval. Without
+// fullRetrievalInterval it starts a Job only for the force annotation. Uses
+// LastFullRetrieval.CompletedAt as both the "we already ingested this Job"
+// marker and the "due for another run" anchor, there is no separate
+// VerifiedLastFullRetrievalAt field.
 func (r *BackupRepositoryReconciler) processE4(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, forceNeeded, allowSpawn bool,
 ) e4Outcome {
 	log := logf.FromContext(ctx)
-	out := e4Outcome{}
+	started := br.Status.FullRetrievalStartedAt
+	out := e4Outcome{unread: started}
 	l := e4Level(br)
 
 	jobs, err := r.listE4Jobs(ctx, br)
@@ -869,66 +934,60 @@ func (r *BackupRepositoryReconciler) processE4(
 		return out
 	}
 
-	jobs = jobsAtCurrentLocation(br, jobs)
+	// A version of arete that does not know the field can have read the result.
+	if len(jobs) == 0 && started != nil && !levelVerifiedAfter(l.lastRun, started.Time) {
+		out = lostFullRetrieval(br, l, *started)
+		l.lastRun = started
+	}
 
 	// Ingest any completed Job result unconditionally — even if neither
 	// schedule nor force is active right now, a Job that completed under
 	// a previous force annotation (now cleared) still needs its result
-	// recorded. Without this, a completed E4 from a force trigger that
-	// got its annotation pruned by Flux SSA between spawn and ingest
-	// would never make it into status.lastFullRetrieval.
-	finished := r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
+	// recorded. Without this, a completed E4 from a force trigger whose
+	// annotation was removed between spawn and ingest would never make
+	// it into status.lastFullRetrieval.
+	r.readJobs(ctx, br, l, jobs, &out.levelOutcome, func(job *batchv1.Job) *metav1.Condition {
 		cond, stats := r.ingestE4Result(ctx, br, job)
 		out.stats = stats
 		return cond
 	})
-	if finished != nil {
+	if out.finishedJob != nil {
 		if out.stats == nil {
 			// The Job ended without a STATS line: killed at its deadline,
-			// evicted, or it crashed. Record that a run finished anyway.
+			// evicted, never started, or it crashed. Record that it ended.
 			// Without this the same Job would be read again on every
 			// reconcile, a scheduled E4 would restart at once, and a
 			// failed on-demand E4 would vanish from status.
-			out.stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(finished)}
+			out.stats = &aretev1alpha1.FullRetrievalStatus{TriggerSource: e4TriggerSource(out.finishedJob)}
 		}
 		out.stats.CompletedAt = metav1.NewTime(*out.completedAt)
 	}
-
-	// Spawn gate: only spawn a new Job when E4 is enabled — either via
-	// schedule (interval set) or via active force annotation.
-	if br.Spec.FullRetrievalInterval == nil && !forceNeeded {
-		out.idle = !out.jobActive
-		return out
+	if len(jobs) == 0 || out.finishedJob != nil {
+		out.unread = nil
+	}
+	if active := firstActiveJob(jobs); active != nil {
+		out.unread = &active.CreationTimestamp
 	}
 
+	// Spawn a new Job if E4 is due by its interval, or if the force annotation
+	// asks for a run that has not been read just above.
 	now := time.Now()
-	lastE4 := latestCompletion(l.lastRun, jobs)
-	scheduledDue := shouldSpawnE4(br, lastE4, now)
-	wanted := scheduledDue || forceNeeded
+	l = l.afterJobs(jobs)
+	forcedAt, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
+	forceNeeded = forceNeeded && !levelVerifiedAfter(l.lastRun, forcedAt)
+	wanted := l.due(now) || forceNeeded
 	out.idle = !wanted && !out.jobActive
 	if wanted && !out.jobActive {
-		since, _ := r.resolveForceE4(br, logr.Discard()) // the caller has logged a malformed value
-		if scheduledDue {
-			since = waitingSince(br, l, lastE4, since, now)
-		}
+		since := waitingSince(br, l, forcedAt, now)
 		r.startValidation(ctx, br, l, since, allowSpawn, &out.levelOutcome, func() error {
-			_, err := r.spawnE4Job(ctx, br, forceNeeded)
+			job, err := r.spawnE4Job(ctx, br, forceNeeded)
+			if err == nil {
+				// The label on the Job says that this run was forced. Reconcile
+				// removes the annotation once the started run is in the status.
+				out.unread, out.startedByForce = &job.CreationTimestamp, forceNeeded
+			}
 			return err
 		})
-		if out.jobActive {
-			// Forced spawns: clear the annotation on the BR right after
-			// the Job exists. Flux SSA's metadata reconciliation tends
-			// to drop the annotation between spawn and ingest otherwise
-			// (caught 2026-05-17 — long-running E4 + 10m Flux interval
-			// = annotation cleared mid-Job, status.lastForcedE4At never
-			// updated). The Job's trigger-source label preserves the
-			// 'this was forced' fact for the eventual ingest.
-			if forceNeeded {
-				if err := r.clearForceE4Annotation(ctx, br); err != nil {
-					log.Error(err, "clear force-e4 annotation")
-				}
-			}
-		}
 	}
 
 	return out
@@ -960,6 +1019,7 @@ func (r *BackupRepositoryReconciler) ingestE4Result(
 		stats.TriggerSource = e4TriggerSource(job)
 	}
 	if !jobSucceeded(job) {
+		logs, _, _ = strings.Cut(logs, "\nSTATS ") // the last line does not say why it failed
 		return condFalse(
 			aretev1alpha1.ReasonFullRetrievalFailed,
 			fmt.Sprintf("full retrieval failed; last log: %s", r.lastLogLine(ctx, br, logs)),
@@ -1009,15 +1069,15 @@ func lastLine(s string) string {
 // spec.s3.credentialsSecret. Returns a clear error if the Secret is missing
 // or required keys are absent — the strict contract demands a loud failure,
 // not a silent fallback.
-func (r *BackupRepositoryReconciler) resolveCredentials(
-	ctx context.Context, br *aretev1alpha1.BackupRepository,
+func resolveCredentials(
+	ctx context.Context, c client.Reader, br *aretev1alpha1.BackupRepository,
 ) (S3Credentials, error) {
 	var secret corev1.Secret
 	key := types.NamespacedName{
 		Namespace: br.Spec.S3.CredentialsSecret.Namespace,
 		Name:      br.Spec.S3.CredentialsSecret.Name,
 	}
-	if err := r.Get(ctx, key, &secret); err != nil {
+	if err := c.Get(ctx, key, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return S3Credentials{}, fmt.Errorf("%w: %s", ErrCredentialsSecretNotFound, key)
 		}
@@ -1128,22 +1188,25 @@ func (r *BackupRepositoryReconciler) applyStatus(
 		st.LastFullRetrieval = e4.stats
 	}
 	recordSuccess(&st.VerifiedLastSuccessfulFullRetrievalAt, e4.levelOutcome)
+	st.FullRetrievalStartedAt = e4.unread
+	recordKnownBackup(br, p.BackupListed)
 
 	metadataValid := settleLevel(br, e2Level(br), e2.levelOutcome, now.Time)
 	sampledIntegrityValid := settleLevel(br, e3Level(br), e3, now.Time)
 	fullRetrievalCompleted := settleLevel(br, e4Level(br), e4.levelOutcome, now.Time)
 
-	// Without a condition the recorded time of a run is not authoritative (the
-	// condition is missing or was reset). Clear it, so the level counts as due
-	// and runs again instead of trusting stale freshness.
+	// Without a condition the recorded times of a level are not authoritative
+	// (the level is disabled, or the condition is missing or was reset). Clear
+	// them, so the level counts as due and starts like a new one. A success from
+	// before would count as expired once the level is enabled again.
 	if metadataValid == nil {
-		st.VerifiedLastValidationAt = nil
+		st.VerifiedLastValidationAt, st.VerifiedLastSuccessfulValidationAt = nil, nil
 	}
 	if sampledIntegrityValid == nil {
-		st.VerifiedLastSampledRetrievalAt = nil
+		st.VerifiedLastSampledRetrievalAt, st.VerifiedLastSuccessfulSampledRetrievalAt = nil, nil
 	}
 	if fullRetrievalCompleted == nil {
-		st.LastFullRetrieval = nil
+		st.LastFullRetrieval, st.VerifiedLastSuccessfulFullRetrievalAt = nil, nil
 	}
 
 	r.applyConditions(br, conditionInputs{
@@ -1164,15 +1227,22 @@ func (r *BackupRepositoryReconciler) applyStatus(
 	})
 
 	var rejected []validationLevel
-	for _, l := range []struct {
-		level validationLevel
-		out   levelOutcome
-	}{{e2Level(br), e2.levelOutcome}, {e3Level(br), e3}, {e4Level(br), e4.levelOutcome}} {
-		if c := l.out.completedResult; c != nil && c.Status == metav1.ConditionFalse {
-			rejected = append(rejected, l.level)
+	outcomes := []levelOutcome{e2.levelOutcome, e3, e4.levelOutcome}
+	for i, l := range validationLevels(br) {
+		if c := outcomes[i].completedResult; c != nil && c.Status == metav1.ConditionFalse {
+			rejected = append(rejected, l)
 		}
 	}
-	return r.writeStatus(ctx, before, br, rejected)
+	if err := r.writeStatus(ctx, before, br, rejected); err != nil {
+		return err
+	}
+	for i, l := range validationLevels(br) {
+		recordValidationRun(br, l.name, outcomes[i])
+		if outcomes[i].jobActive && outcomes[i].notRun != nil {
+			r.queue.wakeNext() // the Job has given its slot back, see runningValidations
+		}
+	}
+	return nil
 }
 
 // conditionInputs lets applyConditions decide which optional E1 sub-
@@ -1293,7 +1363,8 @@ func (r *BackupRepositoryReconciler) applyConditions(
 	// `kubectl get br` (silent success).
 	e4Meaningful := br.Spec.FullRetrievalInterval != nil ||
 		in.fullRetrievalCompleted != nil ||
-		in.e4JobActive
+		in.e4JobActive ||
+		br.Status.FullRetrievalStartedAt != nil // finished, but not readable yet
 	if e4Meaningful {
 		switch {
 		case in.fullRetrievalCompleted != nil:
@@ -1390,7 +1461,11 @@ func backupCurrentCondition(
 		return condUnknown(aretev1alpha1.ReasonBackupStateUnreadable,
 			"could not determine the latest backup: "+p.BackupStateErr.Error())
 	}
-	return computeBackupCurrent(br, now)
+	c := computeBackupCurrent(br, now)
+	if p.IgnoredBackup != "" {
+		c.Message += "; " + p.IgnoredBackup
+	}
+	return c
 }
 
 // computeSizeWithinBudget returns SizeWithinBudget True/False/Unknown:
@@ -1421,6 +1496,9 @@ func computeSizeWithinBudget(br *aretev1alpha1.BackupRepository) *metav1.Conditi
 // computeBackupCurrent applies the lag check: True iff
 // claimedLastSuccessfulBackup is within spec.maxBackupLag of now.
 // False with RepositoryEmpty if no backup has been detected at all.
+// Unknown if its time lies in the future, which is so only if there is no
+// other backup (see byAge): it would stay "current" until then, however long
+// ago it was made.
 func computeBackupCurrent(br *aretev1alpha1.BackupRepository, now time.Time) *metav1.Condition {
 	last := br.Status.ClaimedLastSuccessfulBackup
 	if last == nil {
@@ -1428,6 +1506,11 @@ func computeBackupCurrent(br *aretev1alpha1.BackupRepository, now time.Time) *me
 			aretev1alpha1.ReasonRepositoryEmpty,
 			"no backup detected in repository",
 		)
+	}
+	if forceTimestampInFuture(last.Time, now) {
+		return condUnknown(aretev1alpha1.ReasonBackupTimeInFuture, fmt.Sprintf(
+			"the most recent backup is dated %s, which is in the future: the clock of the store or of arete is wrong, "+
+				"so the age of the backup is not known", stamp(last.Time)))
 	}
 	lag := now.Sub(last.Time)
 	if lag <= br.Spec.MaxBackupLag.Duration {
@@ -1587,11 +1670,14 @@ func (r *BackupRepositoryReconciler) mapSecretToRepositories(
 //   - Watches(): a Job that stopped running: wakes the repositories whose
 //     turn it is under the cluster-wide limit (nextInQueue).
 //   - Watches()— Secret create/update/delete via mapSecretToRepositories.
-//   - Channel: a repository whose turn for the full listing has come.
+//   - Channel: a repository whose turn for the full listing has come, or that
+//     is first in the queue when a validation slot was given back.
 //   - Periodic — Result{RequeueAfter: probeInterval} from each Reconcile.
 func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Room for one wake-up per worker, since every reconcile can send one.
-	r.listings.wake = make(chan event.GenericEvent, maxConcurrentRepositories)
+	// Room for the wake-ups of all workers. A reconcile sends one when its turn
+	// for the listing ends, and up to one per level when it gives back a slot.
+	r.listings.wake = make(chan event.GenericEvent, 4*maxConcurrentRepositories)
+	r.queue.wake = r.listings.wake
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&aretev1alpha1.BackupRepository{},
 			builder.WithPredicates(predicate.Or(
@@ -1620,6 +1706,18 @@ func (r *BackupRepositoryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // worker cannot keep up with a few dozen repositories.
 const maxConcurrentRepositories = 4
 
+// storeTimeout bounds all reads from the store in one reconcile. It leaves room
+// for the longest ones, a full listing and the check of the newest wal-g base
+// backup, one after the other.
+const storeTimeout = inventoryTimeout + walgCheckTimeout + 5*time.Minute
+
+// reconcileTimeout ends a reconcile that hangs for whatever reason. The worker
+// is free again, and so are the repository's turn for a listing and its
+// validation slot. It must exceed storeTimeout: with the context of the
+// reconcile gone nothing can be written to status, and the last one, possibly
+// a healthy one, would stay.
+const reconcileTimeout = storeTimeout + defaultReconcileTimeout
+
 // repositoryControllerOptions returns the queue and worker settings of the
 // BackupRepository controller.
 //
@@ -1627,13 +1725,14 @@ const maxConcurrentRepositories = 4
 // priority queue, ranks the objects listed at start-up below every later
 // event and keeps that rank on each periodic requeue. Probing every
 // repository on schedule is the purpose of this controller. With the priority
-// queue and one worker, a few repositories with busy validation Jobs kept the
-// worker occupied after a restart while the others were never probed again,
-// their status frozen at its last value (seen: 21 of 27 repositories).
+// queue and one worker, a few repositories with busy validation Jobs can keep
+// the worker occupied after a restart while the others are never probed
+// again, their status frozen at its last value.
 func repositoryControllerOptions() controller.Options {
 	return controller.Options{
 		MaxConcurrentReconciles: maxConcurrentRepositories,
 		UsePriorityQueue:        new(false),
+		ReconciliationTimeout:   reconcileTimeout,
 	}
 }
 

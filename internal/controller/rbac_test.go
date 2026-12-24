@@ -302,7 +302,7 @@ var _ = Describe("The manager under its generated role", func() {
 		}
 		Expect(repositories.SetupWithManager(mgr)).To(Succeed())
 		Expect((&BackupRepositoryConditionalReconciler{
-			Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
+			Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(),
 		}).SetupWithManager(mgr)).To(Succeed())
 		stopped := make(chan struct{})
 		go func() {
@@ -398,9 +398,6 @@ var _ = Describe("The manager under its generated role", func() {
 
 		By("comparing the requests with the roles")
 		unusedOnPurpose := []string{
-			// Served by the cache. "list" grants the same access.
-			permission("get", aretev1alpha1.GroupVersion.Group, "backuprepositories"),
-			permission("get", aretev1alpha1.GroupVersion.Group, "backuprepositoryconditionals"),
 			// Watches start with a streaming list ("watch"). Older API servers
 			// do not offer it, and the client falls back to "list".
 			permission("list", "", "configmaps"),

@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"sort"
@@ -45,35 +43,6 @@ const (
 	labelLevelE2   = "e2"
 )
 
-// shouldSpawnE2 returns true if metadataValidationInterval has elapsed
-// since the last E2 run finished — or if no E2 has run at all. lastE2 must
-// include a run ingested in the current reconcile (see latestCompletion).
-func shouldSpawnE2(br *aretev1alpha1.BackupRepository, lastE2 *metav1.Time, now time.Time) bool {
-	if lastE2 == nil {
-		return true
-	}
-	return now.Sub(lastE2.Time) >= br.Spec.MetadataValidationInterval.Duration
-}
-
-// latestCompletion returns the later of the recorded completion time and the
-// completion time of the newest finished Job in jobs.
-//
-// The "is a run due?" check must use it. Status is only patched at the end
-// of a reconcile, so in the reconcile that ingests a finished Job the
-// recorded time is still the previous run's: checking against it started a
-// second Job straight after every first one.
-func latestCompletion(recorded *metav1.Time, jobs []batchv1.Job) *metav1.Time {
-	latest := pickLatestCompletedJob(jobs)
-	if latest == nil {
-		return recorded
-	}
-	done := metav1.NewTime(jobCompletionTime(latest))
-	if recorded != nil && !done.After(recorded.Time) {
-		return recorded
-	}
-	return &done
-}
-
 // listValidationJobs returns the validation Jobs arete spawned for br at the
 // given level, or at every level when level is "".
 //
@@ -82,14 +51,14 @@ func latestCompletion(recorded *metav1.Time, jobs []batchv1.Job) *metav1.Time {
 // deleted and re-created under the same name must not inherit the Jobs of
 // its predecessor.
 func (r *BackupRepositoryReconciler) listValidationJobs(
-	ctx context.Context, br *aretev1alpha1.BackupRepository, level string,
+	ctx context.Context, reader client.Reader, br *aretev1alpha1.BackupRepository, level string,
 ) ([]batchv1.Job, error) {
 	selector := client.MatchingLabels{labelOwnerName: br.Name}
 	if level != "" {
 		selector[labelLevel] = level
 	}
 	var jobs batchv1.JobList
-	if err := r.List(ctx, &jobs,
+	if err := reader.List(ctx, &jobs,
 		client.InNamespace(br.Spec.S3.CredentialsSecret.Namespace), selector,
 	); err != nil {
 		return nil, err
@@ -103,26 +72,12 @@ func (r *BackupRepositoryReconciler) listValidationJobs(
 	return owned, nil
 }
 
-// validationJobInFlight reports whether a validation Job of any level is
-// still running for br. arete runs at most one per repository at a time:
-// the levels contend for the repository lock (restic check takes it
-// exclusively), so overlapping runs fail each other.
-func (r *BackupRepositoryReconciler) validationJobInFlight(
-	ctx context.Context, br *aretev1alpha1.BackupRepository,
-) (bool, error) {
-	jobs, err := r.listValidationJobs(ctx, br, "")
-	if err != nil {
-		return false, err
-	}
-	return firstActiveJob(jobs) != nil, nil
-}
-
 // listE2Jobs returns all E2 Jobs the controller has spawned for the given
 // BackupRepository (in any state — running, succeeded, failed, expired).
 func (r *BackupRepositoryReconciler) listE2Jobs(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) ([]batchv1.Job, error) {
-	return r.listValidationJobs(ctx, br, labelLevelE2)
+	return r.listValidationJobs(ctx, r.Client, br, labelLevelE2)
 }
 
 // jobInFlight reports whether a Job has neither completed nor failed
@@ -160,13 +115,27 @@ func jobFailed(j *batchv1.Job) bool {
 	return false
 }
 
-// jobCompletionTime returns when a Job finished (success or failure).
-// Falls back to creationTimestamp if completionTime is unset on a failed Job.
+// jobCompletionTime returns when a Job finished (success or failure). A
+// failed Job has no completionTime, its condition says when it failed.
 func jobCompletionTime(j *batchv1.Job) time.Time {
 	if j.Status.CompletionTime != nil {
 		return j.Status.CompletionTime.Time
 	}
+	for _, c := range j.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+			return c.LastTransitionTime.Time
+		}
+	}
 	return j.CreationTimestamp.Time
+}
+
+// jobEndedAt is jobCompletionTime, but now for a Job that ended in the future
+// (see jobsAtCurrentLocation).
+func jobEndedAt(j *batchv1.Job, now time.Time) time.Time {
+	if at := jobCompletionTime(j); !forceTimestampInFuture(at, now) {
+		return at
+	}
+	return now
 }
 
 // pickLatestCompletedJob returns the most recently finished Job out of the
@@ -206,7 +175,6 @@ func (r *BackupRepositoryReconciler) spawnE2Job(
 ) (*batchv1.Job, error) {
 	job, err := r.newValidationJob(br, validatorRun{
 		level:    labelLevelE2,
-		jobName:  e2JobName(br),
 		command:  e2CommandFor(br.Spec.Format, autoCleanStaleLocks(br)),
 		args:     e2ArgsFor(br.Spec.Format),
 		env:      validatorEnv(br.Spec),
@@ -253,29 +221,12 @@ func restrictedContainerSecurityContext() *corev1.SecurityContext {
 
 // jobActiveDeadline caps a single Job at 30 minutes. Budget split:
 // up to 15m queued behind a restic repo lock held by another source
-// (typically a VolSync mover during its backup window — confirmed
-// against athenesa/test nextcloud repos), plus up to 15m for the
-// actual validator work (wal-g backup-list is sub-second; restic
+// (typically a VolSync mover during its backup window), plus up to 15m
+// for the actual validator work (wal-g backup-list is sub-second; restic
 // `check --read-data-subset` on a few GB takes 5–10m). A Job that
 // burns the full 30m wall-clock is the genuine 'lock never clears'
 // case and gets killed loudly — preserves the strict contract.
 const jobActiveDeadline = 30 * time.Minute
-
-// e2JobName produces a deterministic name unique per (BR, time-bucket).
-// Including a short hash of (BR generation + current minute) ensures
-// successive cycles get distinct names and avoid collision with the
-// previous Job that may still be in TTL grace.
-func e2JobName(br *aretev1alpha1.BackupRepository) string {
-	now := time.Now().UTC().Format("20060102-1504")
-	hash := sha256.Sum256(fmt.Appendf(nil, "%s-%d-%s", br.Name, br.Generation, now))
-	short := hex.EncodeToString(hash[:4])
-	// Job name max 52 chars (k8s limit minus pod-name suffix headroom).
-	base := fmt.Sprintf("arete-e2-%s", br.Name)
-	if len(base) > 40 {
-		base = base[:40]
-	}
-	return fmt.Sprintf("%s-%s", base, short)
-}
 
 // validatorImageFor returns the configured image for the format, or a
 // loud error if the controller wasn't configured with one (chart bug —
@@ -299,8 +250,8 @@ func (r *BackupRepositoryReconciler) validatorImageFor(format aretev1alpha1.Back
 }
 
 // e2ArgsFor returns the args passed to the validator image's ENTRYPOINT
-// for E2 validation. Both wal-g and restic images have the format binary
-// as their ENTRYPOINT, so we only need to supply the subcommand + flags.
+// for E2 validation. The ENTRYPOINT of the wal-g image is wal-g, so it only
+// needs the subcommand.
 //
 // claimedLatestBackup population is per-format:
 //   - wal-g: owned by E1 sentinel parsing (sentinels are plaintext).
@@ -344,8 +295,8 @@ func e2ArgsFor(format aretev1alpha1.BackupFormat) []string {
 func e2CommandFor(format aretev1alpha1.BackupFormat, cleanLocks bool) []string {
 	switch format {
 	case aretev1alpha1.BackupFormatRestic:
-		// restic image ENTRYPOINT is `restic`; override with a shell to
-		// chain check + snapshots --json. RESTIC_CACHE_DIR=/tmp because
+		// A shell in place of the image's ENTRYPOINT, to chain check +
+		// snapshots --json. RESTIC_CACHE_DIR=/tmp because
 		// the image's nonroot user has no writable home.
 		//
 		// --retry-lock 15m: lock contention should never be a failure
@@ -538,6 +489,10 @@ var forbiddenExtraEnvNames = map[string]bool{
 
 func forbiddenExtraEnv(name string) bool { return forbiddenExtraEnvNames[name] }
 
+// podLogTimeout bounds reading the end of a validator's log. A variable so that
+// tests need not wait.
+var podLogTimeout = 30 * time.Second
+
 // readJobOutput pulls the last 20 lines of the Job's pod logs. Used to
 // surface a meaningful error message in the MetadataValid condition.
 // On any failure, returns a generic placeholder rather than blocking the
@@ -548,6 +503,10 @@ func (r *BackupRepositoryReconciler) readJobOutput(
 	if r.PodLogs == nil {
 		return "(pod log retrieval not configured)"
 	}
+	// The API server passes the log through from the node and sets no limit of
+	// its own.
+	ctx, cancel := context.WithTimeout(ctx, podLogTimeout)
+	defer cancel()
 	pods, err := r.validatorPods(ctx, job)
 	if err != nil {
 		return fmt.Sprintf("(pod lookup failed: %s)", err.Error())

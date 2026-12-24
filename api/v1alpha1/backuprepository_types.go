@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ----- enums -----
@@ -83,8 +84,8 @@ type S3Source struct {
 
 	// additionalSecrets supplies extra credential env vars sourced from
 	// further Secrets — useful when format-specific encryption keys live
-	// separately from the AWS auth Secret (e.g. cnpg-plugin-wal-g splits
-	// nextcloud-s3 from nextcloud-walg-encryption). Each entry follows
+	// separately from the AWS auth Secret (e.g. cnpg-plugin-wal-g keeps the
+	// encryption key in a Secret of its own). Each entry follows
 	// the same SecretReference shape with optional keyMapping. Canonical
 	// names already supplied by credentialsSecret take precedence.
 	// +optional
@@ -123,8 +124,8 @@ type S3Source struct {
 // SecretReference is a namespaced reference to a Secret, with optional
 // key remapping for Secrets whose key names don't match arete's canonical
 // AWS_* / RESTIC_PASSWORD / WALG_LIBSODIUM_KEY conventions. Lets a tenant
-// point arete at the producer's existing Secret (e.g. cnpg-plugin-wal-g's
-// nextcloud-s3 with ACCESS_KEY_ID / ACCESS_SECRET_KEY) without copying.
+// point arete at the producer's existing Secret (e.g. one with the keys
+// ACCESS_KEY_ID / ACCESS_SECRET_KEY) without copying.
 type SecretReference struct {
 	// +kubebuilder:validation:MinLength=1
 	// +required
@@ -138,7 +139,7 @@ type SecretReference struct {
 	// the canonical name arete (and the validator binary) expects;
 	// the MAP VALUE is the actual key in the Secret.
 	//
-	// Example — nextcloud-s3 has ACCESS_KEY_ID/ACCESS_SECRET_KEY:
+	// Example: the Secret has the keys ACCESS_KEY_ID and ACCESS_SECRET_KEY:
 	//   keyMapping:
 	//     AWS_ACCESS_KEY_ID: ACCESS_KEY_ID
 	//     AWS_SECRET_ACCESS_KEY: ACCESS_SECRET_KEY
@@ -156,10 +157,12 @@ type SecretReference struct {
 // BackupRepositorySpec defines the desired state of BackupRepository.
 //
 // All baseline fields (probe + metadata validation intervals, format,
-// credentials, max backup lag) are required by design — arete enforces a
-// strict contract (see ADR-023). E3 (sampled retrieval) and E4 (full
-// retrieval) are opt-in by interval presence: setting the interval enables
-// the level. There are no opt-out / pause / suspend / skip fields.
+// credentials, max backup lag) are required by design. arete enforces a
+// strict contract: a repository it guards is either proven good or reported
+// as not proven, and no setting makes it look guarded when it is not. E3
+// (sampled retrieval) and E4 (full retrieval) are opt-in by interval
+// presence: setting the interval enables the level. There are no opt-out /
+// pause / suspend / skip fields.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.sampledRetrievalInterval) || has(self.sampledRetrievalObjects)",message="sampledRetrievalObjects is required when sampledRetrievalInterval is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.fullRetrievalInterval) || (has(self.fullRetrievalStorageClass) && has(self.fullRetrievalPVCSize))",message="fullRetrievalStorageClass and fullRetrievalPVCSize are required when fullRetrievalInterval is set"
@@ -183,16 +186,18 @@ type BackupRepositorySpec struct {
 	// metadataValidationInterval is how often the E2 (format-aware metadata)
 	// validation Job runs (wal-g backup-list, restic check). For wal-g it is
 	// also how often the files of the newest base backup and the WAL behind it
-	// are checked (condition BackupComplete); a new base backup is checked on
-	// the next probe. Bounded to [1h, 24h].
+	// are checked (condition BackupComplete). A new base backup is checked on
+	// the next probe, and any result but "complete" is checked again earlier,
+	// with a growing pause. Bounded to [1h, 24h].
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('24h')",message="metadataValidationInterval must be between 1h and 24h"
 	// +required
 	MetadataValidationInterval metav1.Duration `json:"metadataValidationInterval"`
 
 	// sampledRetrievalInterval is how often the E3 (sampled retrieval) Job
-	// runs. Optional — setting it enables E3. Bounded to [6h, 7d] when set.
+	// runs. Optional: setting it enables E3. Bounded to [6h, 168h] when set.
+	// There is no unit for days: 7 days are 168h.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('6h') && duration(self) <= duration('168h')",message="sampledRetrievalInterval must be between 6h and 7d when set"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('6h') && duration(self) <= duration('168h')",message="sampledRetrievalInterval must be between 6h and 168h when set, in hours, minutes or seconds (there is no unit for days)"
 	SampledRetrievalInterval *metav1.Duration `json:"sampledRetrievalInterval,omitempty"`
 
 	// sampledRetrievalObjects is the number of objects to download per E3
@@ -206,12 +211,15 @@ type BackupRepositorySpec struct {
 
 	// fullRetrievalInterval is how often the E4 (full retrieval) performance-
 	// test Job runs on a schedule. Optional — setting it enables recurring
-	// E4 cycles. Bounded to [1d, 30d] when set. Per the 'E4 is on-demand
-	// only' design rule (memory: feedback_arete_e4_on_demand), this should
-	// stay unset for per-tenant defaults; trigger ad-hoc runs via the
-	// arete.io/force-e4 annotation instead.
+	// E4 cycles. Bounded to [24h, 720h] when set. There is no unit for days:
+	// 7 days are 168h. A run without a good result is repeated after a day,
+	// then with a growing pause.
+	//
+	// Every run downloads the whole backup, which can be terabytes. Leave this
+	// unset in defaults that apply to many repositories, and start single runs
+	// with the arete.io/force-e4 annotation instead.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 1d and 30d when set"
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('24h') && duration(self) <= duration('720h')",message="fullRetrievalInterval must be between 24h and 720h when set, in hours, minutes or seconds (there is no unit for days)"
 	FullRetrievalInterval *metav1.Duration `json:"fullRetrievalInterval,omitempty"`
 
 	// fullRetrievalStorageClass is the StorageClass of the volume an E4 Job
@@ -219,9 +227,8 @@ type BackupRepositorySpec struct {
 	// with the Job's pod, ten minutes after the run at the latest. The class
 	// must provision volumes dynamically and should have the reclaim policy
 	// Delete: with Retain every run leaves a released volume, including
-	// restored data after a run that was stopped. Should match the
-	// customer's actual restore storage class so the throughput metric is an
-	// honest dress rehearsal.
+	// restored data after a run that was stopped. Use the class a real
+	// restore would write to, so that the measured throughput applies to it.
 	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
 	// E4 is requested but this is unset.
@@ -229,18 +236,28 @@ type BackupRepositorySpec struct {
 	// +kubebuilder:validation:MinLength=1
 	FullRetrievalStorageClass *string `json:"fullRetrievalStorageClass,omitempty"`
 
-	// fullRetrievalPVCSize is the size of the volume of an E4 Job. Sized for
-	// the largest single object only (per-chunk delete keeps steady-state
-	// usage at one object's worth, regardless of repo size).
-	// Required for E4 to spawn — whether triggered by fullRetrievalInterval
+	// fullRetrievalPVCSize is the size of the volume of an E4 Job. arete does
+	// not limit it.
+	//
+	// wal-g: the whole database is restored to it. It needs at least the
+	// uncompressed size of the data directory, plus room for its growth.
+	//
+	// restic: it holds a cache with the index, the snapshots and the directory
+	// metadata of the repository. File contents are read, but not stored.
+	//
+	// When the volume is full, the validator fails without having judged the
+	// repository, and the condition says so (reason ValidatorVolumeFull).
+	//
+	// Required for E4 to spawn, whether triggered by fullRetrievalInterval
 	// or by the arete.io/force-e4 annotation. Loud error at spawn time if
-	// E4 is requested but this is unset. Bounded to [1Gi, 100Gi].
+	// E4 is requested but this is unset.
 	// +optional
 	FullRetrievalPVCSize *resource.Quantity `json:"fullRetrievalPVCSize,omitempty"`
 
 	// maxBackupLag is the maximum age of the most recent successful backup
-	// before BackupCurrent flips to False. Bounded to [1h, 7d].
-	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('168h')",message="maxBackupLag must be between 1h and 7d"
+	// before BackupCurrent flips to False. Bounded to [1h, 168h]. There is no
+	// unit for days: 7 days are 168h.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('168h')",message="maxBackupLag must be between 1h and 168h, in hours, minutes or seconds (there is no unit for days)"
 	// +required
 	MaxBackupLag metav1.Duration `json:"maxBackupLag"`
 
@@ -301,7 +318,8 @@ type LatestBackupStatus struct {
 // InventoryStatus is the arete-observed summary of repository contents
 // (from S3 LIST). Lives under status.observedInventory.
 type InventoryStatus struct {
-	// objectCount is the total number of S3 objects under spec.s3.prefix.
+	// objectCount is the total number of S3 objects under spec.s3.prefix. Folder
+	// objects, which have zero bytes and a key that ends with "/", do not count.
 	ObjectCount int64 `json:"objectCount"`
 
 	// totalBytes is the cumulative size of all objects.
@@ -333,7 +351,7 @@ type WALSegmentStatus struct {
 // GrowthStatus tracks repository growth over a sliding window. Populated
 // once arete has enough history to compute a delta (Pass 3-growth).
 type GrowthStatus struct {
-	// window is the time span this delta covers (e.g. 7d).
+	// window is the time span this delta covers (e.g. 168h).
 	Window metav1.Duration `json:"window"`
 
 	// bytes is the increase in observedInventory.totalBytes over the window.
@@ -347,7 +365,9 @@ type GrowthStatus struct {
 // fail and a performance baseline. Throughput trended over time flags
 // backend or network degradation BEFORE it becomes a recovery emergency.
 type FullRetrievalStatus struct {
-	// completedAt is when the E4 Job finished (regardless of success).
+	// completedAt is when the E4 Job ended (regardless of success, and also if
+	// its validator never started), or when it was created if the Job was gone
+	// before arete read its result (reason ValidationResultLost).
 	CompletedAt metav1.Time `json:"completedAt"`
 
 	// durationSeconds is total wall time for the retrieval.
@@ -356,9 +376,9 @@ type FullRetrievalStatus struct {
 	// bytesTransferred is the cumulative bytes read across all objects.
 	BytesTransferred int64 `json:"bytesTransferred"`
 
-	// throughputBytesPerSec is bytesTransferred / durationSeconds —
-	// includes Ceph RBD write overhead because the PVC writes are real.
-	// Plug this into RTO calculations.
+	// throughputBytesPerSec is bytesTransferred / durationSeconds. For wal-g
+	// it includes writing the restored files to the volume, as a real restore
+	// does. Use it to estimate how long a restore takes.
 	ThroughputBytesPerSec int64 `json:"throughputBytesPerSec"`
 
 	// objectsRetrieved is the number of S3 objects successfully fetched.
@@ -430,8 +450,11 @@ const (
 	// RepositoryEmpty means the store answered and there is no backup. It is
 	// never used when the answer could not be obtained: that is
 	// BackupStateUnreadable (or FormatNotImplemented), reported as Unknown.
+	// BackupTimeInFuture is Unknown as well: the store dates every backup in the
+	// future, so the age cannot be told.
 	ReasonRepositoryEmpty       = "RepositoryEmpty"
 	ReasonBackupStateUnreadable = "BackupStateUnreadable"
+	ReasonBackupTimeInFuture    = "BackupTimeInFuture"
 	ReasonFormatNotImplemented  = "FormatNotImplemented"
 	ReasonBackupLagExceeded     = "BackupLagExceeded"
 	ReasonSizeBudgetExceeded    = "SizeBudgetExceeded"
@@ -474,6 +497,29 @@ const (
 	ReasonValidatorOutOfMemory       = "ValidatorOutOfMemory"
 	ReasonValidationInterrupted      = "ValidationInterrupted"
 
+	// ReasonValidatorVolumeFull: the volume of a full retrieval
+	// (spec.fullRetrievalPVCSize) was full when the validator failed.
+	ReasonValidatorVolumeFull = "ValidatorVolumeFull"
+
+	// ReasonValidationResultLost: a validation Job failed and its pod is gone, or
+	// the Job of a full retrieval was gone before arete read its result. The run
+	// may have rejected the repository.
+	//
+	// The same goes for ReasonS3Unreachable on a level: the validator failed, and
+	// a probe during the run could not read from the store either. With an
+	// interval, an earlier good result stays until it expires, and the run is
+	// repeated soon. Without one (a full retrieval started by hand) nothing would
+	// repeat it, so the condition becomes Unknown.
+	ReasonValidationResultLost = "ValidationResultLost"
+
+	// ReasonRepositoryLocked: the validator could not lock the repository,
+	// because another process held a lock for too long (restic only).
+	ReasonRepositoryLocked = "RepositoryLocked"
+
+	// ReasonSampledSegmentDeleted: retention deleted a WAL segment between the
+	// choice of the sample and its retrieval (E3 of wal-g only).
+	ReasonSampledSegmentDeleted = "SampledSegmentDeleted"
+
 	// ReasonValidationPending: an earlier attempt gave no answer and a new
 	// run is in progress.
 	ReasonValidationPending = "ValidationPending"
@@ -482,6 +528,12 @@ const (
 	// its last WAL segment has not arrived yet. Reported as Unknown for at most
 	// an hour, then as WALSegmentsMissing.
 	ReasonWALNotYetArchived = "WALNotYetArchived"
+
+	// ReasonTimelineStartUnknown: no WAL is missing as far as the names tell,
+	// but they do not show in which segment a timeline begins. Segments missing
+	// there would go unnoticed. Also when nothing of the newest timeline is
+	// archived while an older one is still being archived.
+	ReasonTimelineStartUnknown = "TimelineStartUnknown"
 
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)
 	ReasonLayerTwoNotYetAvailable = "LayerTwoNotYetAvailable"
@@ -512,6 +564,12 @@ type BackupRepositoryStatus struct {
 	// +optional
 	LastProbedAt *metav1.Time `json:"lastProbedAt,omitempty"`
 
+	// lastUnreachableAt is when a probe last could not reach the store or not
+	// read from it. A validator that failed in a run during which this happened
+	// gave no answer about the repository (reason S3Unreachable).
+	// +optional
+	LastUnreachableAt *metav1.Time `json:"lastUnreachableAt,omitempty"`
+
 	// claimedLatestBackup is the producer-reported metadata of the most
 	// recent backup (parsed from format-specific sentinel files).
 	// +optional
@@ -541,6 +599,14 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedLocation string `json:"observedLocation,omitempty"`
 
+	// observedBackupLocation is the repository in which arete last knew of a
+	// finished backup, in the form of observedLocation: one was listed or
+	// claimed there, or a retrieval (E3, E4) succeeded. It stays when the backup
+	// disappears. A repository that was seen with a backup is not a new one, so
+	// a BackupRepositoryConditional does not apply whenEmpty when it is empty.
+	// +optional
+	ObservedBackupLocation string `json:"observedBackupLocation,omitempty"`
+
 	// locationChangedAt is when arete last noticed that the spec points at a
 	// different repository than before. Unset if that never happened.
 	// +optional
@@ -559,6 +625,13 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedNewestWALSegment *WALSegmentStatus `json:"observedNewestWALSegment,omitempty"`
 
+	// lastCompletenessCheckAt is when arete last checked the newest base backup
+	// and the WAL behind it, whatever the outcome (wal-g only). The
+	// BackupComplete condition carries the outcome. A result that is True
+	// expires when no newer check has finished in time.
+	// +optional
+	LastCompletenessCheckAt *metav1.Time `json:"lastCompletenessCheckAt,omitempty"`
+
 	// observedInventory is arete's direct measurement of repository contents,
 	// from a full listing. Recomputed once per metadataValidationInterval, at
 	// a point in the interval that is fixed for each repository. One
@@ -572,9 +645,9 @@ type BackupRepositoryStatus struct {
 	// +optional
 	ObservedGrowth *GrowthStatus `json:"observedGrowth,omitempty"`
 
-	// verifiedLastValidationAt is when the most recent E2 run finished,
-	// whatever its outcome. The MetadataValid condition carries the outcome.
-	// For "when was this last proven good" read
+	// verifiedLastValidationAt is when the most recent E2 Job ended, whatever
+	// became of it, also if its validator never started. The MetadataValid
+	// condition carries the outcome. For "when was this last proven good" read
 	// verifiedLastSuccessfulValidationAt.
 	// +optional
 	VerifiedLastValidationAt *metav1.Time `json:"verifiedLastValidationAt,omitempty"`
@@ -584,10 +657,10 @@ type BackupRepositoryStatus struct {
 	// +optional
 	VerifiedLastSuccessfulValidationAt *metav1.Time `json:"verifiedLastSuccessfulValidationAt,omitempty"`
 
-	// verifiedLastSampledRetrievalAt is when the most recent E3 run finished,
-	// whatever its outcome. The SampledIntegrityValid condition carries the
-	// outcome. For "when was this last proven good" read
-	// verifiedLastSuccessfulSampledRetrievalAt.
+	// verifiedLastSampledRetrievalAt is when the most recent E3 Job ended,
+	// whatever became of it, also if its validator never started. The
+	// SampledIntegrityValid condition carries the outcome. For "when was this
+	// last proven good" read verifiedLastSuccessfulSampledRetrievalAt.
 	// +optional
 	VerifiedLastSampledRetrievalAt *metav1.Time `json:"verifiedLastSampledRetrievalAt,omitempty"`
 
@@ -607,14 +680,27 @@ type BackupRepositoryStatus struct {
 	// +optional
 	LastFullRetrieval *FullRetrievalStatus `json:"lastFullRetrieval,omitempty"`
 
+	// fullRetrievalStartedAt is when the E4 Job was created whose result arete
+	// has not read yet. Absent when there is none. If that Job disappears before
+	// its result was read, FullRetrievalCompleted reports it with the reason
+	// ValidationResultLost.
+	// +optional
+	FullRetrievalStartedAt *metav1.Time `json:"fullRetrievalStartedAt,omitempty"`
+
+	// readFutureJobs holds the UIDs of validation Jobs that ended in the future
+	// according to their own times, and whose result has been read. Those times
+	// cannot tell that, and a Job must count only once. Absent unless a clock in
+	// the cluster is wrong or was corrected.
+	// +listType=atomic
+	// +optional
+	ReadFutureJobs []types.UID `json:"readFutureJobs,omitempty"`
+
 	// lastForceRevalidatedAt records the value of the
 	// `arete.io/force-revalidate` annotation that was most recently
-	// honored. The controller compares the annotation timestamp against
-	// this field on each reconcile: when annotation > status, the
-	// E2/E3 cooldown is bypassed for this cycle and the field is
-	// updated. Lets operators trigger an immediate re-run after a
-	// repository transition (fresh prefix, just-landed first backup,
-	// post-drill) without waiting for the next natural interval.
+	// honored. While the annotation is newer than this field, E2 and then E3
+	// (if enabled) are due whatever their interval says, and go first in the
+	// queue for validation Jobs. They still need a free slot and a store that
+	// can be reached. The field is updated when both have finished.
 	// +optional
 	LastForceRevalidatedAt *metav1.Time `json:"lastForceRevalidatedAt,omitempty"`
 
@@ -623,15 +709,14 @@ type BackupRepositoryStatus struct {
 	// pattern as lastForceRevalidatedAt: annotation > status fires
 	// E4 once, the value is written back so the same annotation
 	// doesn't re-loop. Enables on-demand E4 runs without setting
-	// fullRetrievalInterval (which would create a recurring schedule
-	// — explicitly avoided per the 'E4 is on-demand only' design).
+	// fullRetrievalInterval, which would create a recurring schedule.
 	// +optional
 	LastForcedE4At *metav1.Time `json:"lastForcedE4At,omitempty"`
 }
 
 // AnnotationForceRevalidate is the BackupRepository annotation that
-// triggers an out-of-band re-run of E2 (and E3 if enabled), bypassing
-// the per-level cooldown. Value MUST be an RFC3339 timestamp; the
+// asks for a run of E2 (and then E3 if enabled) whatever their interval
+// says (see status.lastForceRevalidatedAt). Value MUST be an RFC3339 timestamp; the
 // controller honors it once and records it in
 // status.lastForceRevalidatedAt so the same value doesn't loop.
 const AnnotationForceRevalidate = "arete.io/force-revalidate"
@@ -685,8 +770,9 @@ const AnnotationForceE4 = "arete.io/force-e4"
 
 // BackupRepository declares an S3-backed backup location to be continuously
 // validated by the arete operator at four depth levels (E1 existence →
-// E2 metadata → E3 sampled retrieval → E4 full retrieval). See ADR-022
-// for the layer model and ADR-023 for arete's design.
+// E2 metadata → E3 sampled retrieval → E4 full retrieval). Each level proves
+// more than the one before and costs more, so each has its own interval and
+// its own condition.
 type BackupRepository struct {
 	metav1.TypeMeta `json:",inline"`
 

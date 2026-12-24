@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"time"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -24,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/selection"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 )
 
 // CacheOptions limits what the manager keeps in memory. A watch without
@@ -55,6 +58,16 @@ func ClientOptions() client.Options {
 			},
 		},
 	}
+}
+
+// defaultReconcileTimeout is ample for a reconcile that only talks to the API
+// server, which by default ends a request after a minute.
+const defaultReconcileTimeout = 5 * time.Minute
+
+// ControllerOptions returns the defaults of all controllers. A reconcile
+// without a time limit could occupy its worker for ever.
+func ControllerOptions() config.Controller {
+	return config.Controller{ReconciliationTimeout: defaultReconcileTimeout}
 }
 
 // validationJobSelector selects the Jobs that carry arete's repository label.

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -95,48 +96,62 @@ func TestExplainFailedJob(t *testing.T) {
 		backoff  = batchv1.JobReasonBackoffLimitExceeded
 		deadline = batchv1.JobReasonDeadlineExceeded
 	)
+	fullRetrieval := jobFailedBecause(backoff)
+	fullRetrieval.Labels[labelLevel] = labelLevelE4
 	cases := []struct {
 		name     string
 		job      *batchv1.Job
 		pod      *corev1.Pod
 		previous *metav1.Condition
+		format   aretev1alpha1.BackupFormat // restic when empty
 
-		rejected, started bool
-		reason, contains  string
+		reason, contains string // no reason: the repository was rejected
 	}{
-		{name: "the validator exits with an error", job: jobFailedBecause(backoff), pod: exit(1, "Error"),
-			rejected: true, started: true},
-		{name: "the validator crashes while reading", job: jobFailedBecause(backoff), pod: exit(139, "Error"),
-			rejected: true, started: true},
+		{name: "the validator exits with an error", job: jobFailedBecause(backoff), pod: exit(1, "Error")},
+		{name: "the validator crashes while reading", job: jobFailedBecause(backoff), pod: exit(139, "Error")},
+		{name: "restic: wrong password", job: jobFailedBecause(backoff), pod: exit(12, "Error")},
+		{name: "restic: somebody else holds the lock", job: jobFailedBecause(backoff), pod: exit(11, "Error"),
+			reason: aretev1alpha1.ReasonRepositoryLocked, contains: "exit code 11"},
+		{name: "wal-g gives 11 no meaning", job: jobFailedBecause(backoff), pod: exit(11, "Error"),
+			format: aretev1alpha1.BackupFormatWalg},
+		{name: "E4: the volume is full", job: fullRetrieval, pod: exit(28, "Error"),
+			format: aretev1alpha1.BackupFormatWalg,
+			reason: aretev1alpha1.ReasonValidatorVolumeFull, contains: "fullRetrievalPVCSize"},
+		{name: "the other levels give 28 no meaning", job: jobFailedBecause(backoff), pod: exit(28, "Error")},
 		{name: "out of memory", job: jobFailedBecause(backoff), pod: exit(137, "OOMKilled"),
-			started: true, reason: aretev1alpha1.ReasonValidatorOutOfMemory},
+			reason: aretev1alpha1.ReasonValidatorOutOfMemory},
 		{name: "killed by a signal", job: jobFailedBecause(backoff), pod: exit(137, "Error"),
-			started: true, reason: aretev1alpha1.ReasonValidationInterrupted, contains: "exit code 137"},
+			reason: aretev1alpha1.ReasonValidationInterrupted, contains: "exit code 137"},
 		{name: "evicted", job: jobFailedBecause(backoff), pod: evicted,
-			started: true, reason: aretev1alpha1.ReasonValidationInterrupted, contains: "node was low on memory"},
+			reason: aretev1alpha1.ReasonValidationInterrupted, contains: "node was low on memory"},
 		{name: "rejected by the kubelet", job: jobFailedBecause(backoff), pod: rejectedByKubelet,
 			reason: aretev1alpha1.ReasonValidationInterrupted, contains: "allocate failed"},
 		{name: "the validator is not in the image", job: jobFailedBecause(backoff), pod: exit(127, "Error"),
 			reason: aretev1alpha1.ReasonValidatorConfigError, contains: "127"},
 		{name: "the pod is gone", job: jobFailedBecause(backoff),
-			started: true, reason: aretev1alpha1.ReasonValidationInterrupted, contains: "pod is gone"},
+			reason: aretev1alpha1.ReasonValidationResultLost, contains: "pod is gone"},
 		{name: "deadline while running", job: jobFailedBecause(deadline), previous: goodResult,
-			started: true, reason: aretev1alpha1.ReasonValidationDeadlineExceeded, contains: "30m0s"},
+			reason: aretev1alpha1.ReasonValidationDeadlineExceeded, contains: "30m0s"},
 		{name: "deadline while running after a slow start", job: jobFailedBecause(deadline),
 			previous: condUnknown(aretev1alpha1.ReasonValidationPending, ""),
-			started:  true, reason: aretev1alpha1.ReasonValidationDeadlineExceeded},
-		{name: "deadline without ever starting: the known cause stays", job: jobFailedBecause(deadline), previous: waited},
+			reason:   aretev1alpha1.ReasonValidationDeadlineExceeded},
+		{name: "deadline without ever starting: the known cause stays", job: jobFailedBecause(deadline), previous: waited,
+			reason: aretev1alpha1.ReasonValidatorPodUnschedulable, contains: "0/3 nodes are available"},
 		{name: "the same after a rejection", job: jobFailedBecause(deadline),
-			previous: replaceResult(condFalse(aretev1alpha1.ReasonMetadataValidationFailed, "bad"), waited)},
+			previous: replaceResult(condFalse(aretev1alpha1.ReasonMetadataValidationFailed, "bad"), waited),
+			reason:   aretev1alpha1.ReasonValidatorPodUnschedulable, contains: "0/3 nodes are available"},
+		{name: "the same after the result expired", job: jobFailedBecause(deadline),
+			previous: keepNote(condUnknown(aretev1alpha1.ReasonValidationOverdue, "expired"), withNoAnswer(goodResult, waited, false)),
+			reason:   aretev1alpha1.ReasonValidatorPodUnschedulable, contains: "0/3 nodes are available"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := explainFailedJob(tc.job, tc.pod, tc.previous)
-			if got.rejected != tc.rejected || got.started != tc.started || got.why.reason != tc.reason {
-				t.Fatalf("got %+v", got)
+			got := explainFailedJob(cmp.Or(tc.format, aretev1alpha1.BackupFormatRestic), tc.job, tc.pod, tc.previous)
+			if got == nil {
+				got = &noAnswer{}
 			}
-			if !strings.Contains(got.why.message, tc.contains) {
-				t.Errorf("message = %q, want it to contain %q", got.why.message, tc.contains)
+			if got.reason != tc.reason || !strings.Contains(got.message, tc.contains) {
+				t.Errorf("got %+v, want reason %q and a message with %q", got, tc.reason, tc.contains)
 			}
 		})
 	}
@@ -343,75 +358,72 @@ func TestLevels_JobCannotBeCreated(t *testing.T) {
 
 	t.Run("E4 requested without a storage class", func(t *testing.T) {
 		br := provenAt(time.Now().Add(-7 * time.Hour))
+		requestE4(br)
 		out := jobTestReconciler(t).processE4(ctx, br, true, true)
 		wantCond(t, out.notRun, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationSetupFailed)
 	})
 }
 
-// A run that was stopped counts as a run (the next one waits for the
-// interval); a Job whose validator never started does not, so the level is
-// tried again as soon as that Job is gone.
-func TestProcessE2_PacingAfterNoAnswer(t *testing.T) {
+// Every Job that ended is an attempt, whatever became of it: the next one comes
+// after a pause, and the message says once when the repository was last proven
+// good.
+func TestProcessE2_EveryEndedJobIsAnAttempt(t *testing.T) {
 	ctx := context.Background()
-	now := time.Now()
-	job := func(br *aretev1alpha1.BackupRepository) *batchv1.Job {
-		j := finishedJob("e2-failed", labelLevelE2, br, now.Add(-31*time.Minute), false)
-		j.Status.Conditions[0].Reason = batchv1.JobReasonDeadlineExceeded
-		return j
+	const deadline, backoff = batchv1.JobReasonDeadlineExceeded, batchv1.JobReasonBackoffLimitExceeded
+	for name, tc := range map[string]struct {
+		failed, waited, want string
+		pod                  *corev1.Pod
+	}{
+		"stopped at the deadline": {failed: deadline, want: aretev1alpha1.ReasonValidationDeadlineExceeded},
+		"never started": {failed: deadline, waited: aretev1alpha1.ReasonValidatorImagePullFailed,
+			want: aretev1alpha1.ReasonValidatorImagePullFailed},
+		"could not be executed": {failed: backoff, want: aretev1alpha1.ReasonValidatorConfigError,
+			pod: failedPod(corev1.ContainerStateTerminated{ExitCode: 127, Reason: "Error"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			br := provenAt(time.Now().Add(-7 * time.Hour))
+			if tc.waited != "" {
+				setCond(br, aretev1alpha1.ConditionMetadataValid, withNoAnswer(goodResult,
+					condUnknown(tc.waited, "ErrImagePull; "+e2Level(br).proven()), false))
+			}
+			job := finishedJob("e2-failed", labelLevelE2, br, time.Now().Add(-time.Minute), false)
+			job.Status.Conditions[0].Reason = tc.failed
+			objs := []client.Object{job}
+			if tc.pod != nil {
+				tc.pod.Labels = map[string]string{jobNameLabel: job.Name}
+				objs = append(objs, tc.pod)
+			}
+
+			r := jobTestReconciler(t, objs...)
+			out := r.processE2(ctx, br, time.Time{}, false, true)
+			wantCond(t, out.completedResult, metav1.ConditionUnknown, tc.want)
+			if n := strings.Count(out.completedResult.Message, "last proven good at"); n != 1 {
+				t.Errorf("message = %q", out.completedResult.Message)
+			}
+			if n := countJobs(t, r); n != 1 {
+				t.Errorf("the next attempt started without a pause: %d Jobs", n)
+			}
+			recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out.levelOutcome)
+			if since := time.Since(br.Status.VerifiedLastValidationAt.Time); since > 2*time.Minute {
+				t.Errorf("the attempt was not recorded: last one %v ago", since)
+			}
+		})
 	}
-
-	t.Run("stopped at the deadline", func(t *testing.T) {
-		br := provenAt(now.Add(-7 * time.Hour))
-		out := jobTestReconciler(t, job(br)).processE2(ctx, br, time.Time{}, false, true)
-		wantCond(t, out.completedResult, metav1.ConditionUnknown, aretev1alpha1.ReasonValidationDeadlineExceeded)
-		recordRun(&br.Status.VerifiedLastValidationAt, &br.Status.VerifiedLastSuccessfulValidationAt, out.levelOutcome)
-
-		// The Job is gone; the interval has not elapsed.
-		r := jobTestReconciler(t)
-		r.processE2(ctx, br, time.Time{}, false, true)
-		if n := countJobs(t, r); n != 0 {
-			t.Errorf("a validator that runs into its deadline must not run back to back: %d Jobs", n)
-		}
-	})
-
-	t.Run("never started", func(t *testing.T) {
-		br := provenAt(now.Add(-7 * time.Hour))
-		setCond(br, aretev1alpha1.ConditionMetadataValid,
-			condUnknown(aretev1alpha1.ReasonValidatorImagePullFailed, "ErrImagePull"))
-		r := jobTestReconciler(t, job(br))
-		out := r.processE2(ctx, br, time.Time{}, false, true)
-		if out.completedResult != nil || countJobs(t, r) != 1 {
-			t.Fatalf("outcome %+v with %d Jobs", out.levelOutcome, countJobs(t, r))
-		}
-		r = jobTestReconciler(t)
-		r.processE2(ctx, br, time.Time{}, false, true)
-		if n := countJobs(t, r); n != 1 {
-			t.Errorf("the level is still due and must be tried again: %d Jobs", n)
-		}
-	})
-
-	t.Run("could not be executed", func(t *testing.T) {
-		br := provenAt(now.Add(-7 * time.Hour))
-		j := job(br)
-		j.Status.Conditions[0].Reason = batchv1.JobReasonBackoffLimitExceeded
-		pod := failedPod(corev1.ContainerStateTerminated{ExitCode: 127, Reason: "Error"})
-		pod.Labels = map[string]string{"job-name": j.Name}
-		out := jobTestReconciler(t, j, pod).processE2(ctx, br, time.Time{}, false, true)
-		wantCond(t, out.notRun, metav1.ConditionUnknown, aretev1alpha1.ReasonValidatorConfigError)
-		if out.completedResult != nil || out.completedAt != nil {
-			t.Errorf("nothing was validated, but a run was recorded: %+v", out.levelOutcome)
-		}
-	})
 }
 
 func TestRequeueAfter(t *testing.T) {
-	br := jobTestRepository()
+	br := provenAt(time.Now())
 	br.Spec.ProbeInterval.Duration = time.Hour
 	if got := requeueAfter(br, levelOutcome{}, levelOutcome{}); got != time.Hour {
 		t.Errorf("got %v", got)
 	}
 	if got := requeueAfter(br, levelOutcome{}, levelOutcome{recheckAfter: 10 * time.Minute}); got != 10*time.Minute {
 		t.Errorf("got %v", got)
+	}
+	setCond(br, aretev1alpha1.ConditionMetadataValid, condFalse(aretev1alpha1.ReasonMetadataValidationFailed, "x"))
+	br.Status.VerifiedLastSuccessfulValidationAt = nil
+	if got := requeueAfter(br, levelOutcome{}); got < 9*time.Minute || got > 11*time.Minute {
+		t.Errorf("a rejected repository is looked at again after %v, want when the run is repeated", got)
 	}
 	br.Spec.ProbeInterval.Duration = time.Minute
 	if got := requeueAfter(br, levelOutcome{recheckAfter: 10 * time.Minute}); got != time.Minute {

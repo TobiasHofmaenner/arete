@@ -38,13 +38,14 @@ tests:
                 longer processes this repository (check status.lastProbedAt and
                 the controller's log).
 
-  - name: a level without an answer alerts, also across a controller restart
+  - name: a level without an answer alerts, also when the manager's pod is replaced
     interval: 1m
     input_series:
-      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="a"}
-        values: -1x60
-      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="b"}
-        values: _x59 -1x100
+      # The node fails: eight minutes until another pod works.
+      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="a", instance="10.0.0.1:8443"}
+        values: -1x90 stale
+      - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="b", instance="10.0.0.2:8443"}
+        values: _x99 -1x100
       - series: arete_condition_state{br="unchecked", format="wal-g", condition="BackupComplete", pod="b"}
         values: -1x160
       # Good, rejected, and without an answer for an hour only.
@@ -97,14 +98,14 @@ tests:
         values: _x10 600x200
       - series: arete_validation_waiting_since_timestamp_seconds{br="refused", format="restic", level="e2", reason="StartFailed", pod="a"}
         values: _x10 600x200
-      # Started after an hour.
+      # Started after two hours and ten minutes.
       - series: arete_validation_waiting_since_timestamp_seconds{br="started", format="restic", level="e2", reason="LimitReached", pod="a"}
-        values: _x10 600x59 stale
+        values: _x10 600x130 stale
     promql_expr_test:
-      - eval_time: 140m
+      - eval_time: 155m
         expr: count by (br) (ALERTS{alertname="AreteValidationWaiting", alertstate="firing"})
         exp_samples: []
-      - eval_time: 150m
+      - eval_time: 165m
         expr: count by (br) (ALERTS{alertname="AreteValidationWaiting", alertstate="firing"})
         exp_samples:
           - labels: '{br="queued"}'
@@ -112,17 +113,47 @@ tests:
           - labels: '{br="listing"}'
             value: 1
 
+  - name: a wait alerts although its reason changes, and names the current one
+    interval: 1m
+    input_series:
+      # Due after ten minutes (600 s). Either reason lasts for ten minutes.
+      - series: arete_validation_waiting_since_timestamp_seconds{br="both", format="walg", level="e3", reason="LimitReached", pod="a"}
+        values: _x10 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale
+      - series: arete_validation_waiting_since_timestamp_seconds{br="both", format="walg", level="e3", reason="ListingPending", pod="a"}
+        values: _x20 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale _x9 600x9 stale
+    alert_rule_test:
+      - eval_time: 155m
+        alertname: AreteValidationWaiting
+        exp_alerts: []
+      - eval_time: 165m
+        alertname: AreteValidationWaiting
+        exp_alerts:
+          - exp_labels: {severity: warning, br: both, format: walg, level: e3}
+            exp_annotations:
+              summary: "BackupRepository both e3 is overdue and does not start"
+              description: |
+                The e3 validation of both has been due for
+                2h 35m 0s. Reason: ListingPending.
+                LimitReached: too many repositories for the limit
+                (chart value validationJobs.maxConcurrent), or Jobs that do not end.
+                RepositoryBusy: another validation of the same repository runs.
+                ListingPending: a sampled retrieval needs a full listing of the
+                repository, and others are listed first or the last attempt failed.
+
   - name: an inventory that is not renewed, or was never taken
     interval: 5m
     input_series:
+      # Too old after 49 hours. The manager's pod is replaced after 52.
       - series: arete_inventory_timestamp_seconds{br="old", format="restic", pod="a"}
-        values: 3600x900
+        values: 3600x623 stale
+      - series: arete_inventory_timestamp_seconds{br="old", format="restic", pod="b"}
+        values: _x626 3600x300
       - series: arete_inventory_timestamp_seconds{br="never", format="restic", pod="a"}
         values: _x720 0x240
       - series: arete_inventory_timestamp_seconds{br="renewed", format="restic", pod="a"}
         values: 3600x360 108000x540
     promql_expr_test:
-      - eval_time: 60h
+      - eval_time: 57h
         expr: count by (br) (ALERTS{alertname="AreteInventoryOutdated", alertstate="firing"})
         exp_samples:
           - labels: '{br="old"}'
@@ -153,3 +184,229 @@ tests:
         exp_samples:
           - labels: '{alertname="AreteBackupIncomplete", br="gap"}'
             value: 1
+
+  # A crash or a lost lease ends all series for a minute, every time. Whatever
+  # the pause between two restarts, an alert must not start again.
+  - name: restarts of the manager do not silence the alerts about repositories
+    interval: 1m
+    input_series:
+      # Every 12 minutes.
+      - series: arete_condition_state{br="r12", format="restic", condition="Healthy", pod="a"}
+        values: &r12 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale
+      - series: arete_condition_state{br="r12", format="restic", condition="MetadataValid", pod="a"}
+        values: *r12
+      - series: arete_condition_state{br="r12", format="restic", condition="SampledIntegrityValid", pod="a"}
+        values: *r12
+      - series: arete_condition_state{br="r12", format="restic", condition="Reachable", pod="a"}
+        values: *r12
+      # The result expired after ten minutes, a run is due since the start, and
+      # there has never been an inventory.
+      - series: arete_validation_valid_until_timestamp_seconds{br="r12", format="restic", level="e2", pod="a"}
+        values: 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale 600x10 stale
+      - series: arete_validation_waiting_since_timestamp_seconds{br="r12", format="restic", level="e2", reason="LimitReached", pod="a"}
+        values: 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale 0x10 stale
+      # Every 28 minutes.
+      - series: arete_condition_state{br="r28", format="wal-g", condition="BackupCurrent", pod="a"}
+        values: 0x26 stale 0x26 stale 0x26 stale 0x26 stale 0x26 stale
+      - series: arete_condition_state{br="r28", format="wal-g", condition="BackupComplete", pod="a"}
+        values: 0x26 stale 0x26 stale 0x26 stale 0x26 stale 0x26 stale
+      # Every 55 minutes.
+      - series: arete_condition_state{br="r55", format="wal-g", condition="BackupCurrent", pod="a"}
+        values: 0x53 stale 0x53 stale 0x53 stale
+      # Every 60 and 110 minutes, never validated.
+      - series: arete_condition_state{br="r60", format="restic", condition="MetadataValid", pod="a"}
+        values: -1x58 stale -1x58 stale -1x58 stale
+      - series: arete_condition_state{br="r60", format="restic", condition="Healthy", pod="a"}
+        values: -1x58 stale -1x58 stale -1x58 stale
+      - series: arete_condition_state{br="r110", format="wal-g", condition="BackupComplete", pod="a"}
+        values: -1x108 stale -1x108 stale
+    promql_expr_test:
+      - eval_time: 125m
+        expr: count by (br, alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="r12", alertname="AreteBackupRepositoryUnhealthy"}', value: 1}
+          - {labels: '{br="r12", alertname="AreteMetadataValidationFailing"}', value: 1}
+          - {labels: '{br="r12", alertname="AreteSampledRetrievalFailing"}', value: 1}
+          - {labels: '{br="r12", alertname="AreteRepositoryUnreachable"}', value: 1}
+          - {labels: '{br="r12", alertname="AreteValidationStopped"}', value: 1}
+          - {labels: '{br="r28", alertname="AreteBackupStale"}', value: 1}
+          - {labels: '{br="r28", alertname="AreteBackupIncomplete"}', value: 1}
+          - {labels: '{br="r55", alertname="AreteBackupStale"}', value: 1}
+          - {labels: '{br="r60", alertname="AreteValidationWithoutResult"}', value: 1}
+          - {labels: '{br="r60", alertname="AreteBackupRepositoryStateUnknown"}', value: 1}
+          - {labels: '{br="r110", alertname="AreteValidationWithoutResult"}', value: 1}
+      - eval_time: 155m
+        expr: count by (br) (ALERTS{alertname="AreteValidationWaiting", alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="r12"}', value: 1}
+
+  - name: an alert ends soon after the condition was corrected
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="corrected", format="restic", condition="Healthy", pod="a"}
+        values: 0x90 1x60
+      # Corrected while the manager's pod was replaced.
+      - series: arete_condition_state{br="replaced", format="restic", condition="Healthy", pod="a"}
+        values: 0x90 stale
+      - series: arete_condition_state{br="replaced", format="restic", condition="Healthy", pod="b"}
+        values: _x95 1x60
+      # The BackupRepository was deleted.
+      - series: arete_condition_state{br="deleted", format="restic", condition="Healthy", pod="a"}
+        values: 0x90 stale
+    promql_expr_test:
+      - eval_time: 90m
+        expr: count by (br) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="corrected"}', value: 1}
+          - {labels: '{br="replaced"}', value: 1}
+          - {labels: '{br="deleted"}', value: 1}
+      - eval_time: 95m
+        expr: count by (br) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="deleted"}', value: 1}
+      - eval_time: 105m
+        expr: count by (br) (ALERTS{alertstate="firing"})
+        exp_samples: []
+
+  - name: a healthy repository does not hide one of the same name in another cluster
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{cluster="one", br="db", format="restic", condition="Healthy", pod="a"}
+        values: 0x90
+      - series: arete_condition_state{cluster="two", br="db", format="restic", condition="Healthy", pod="b"}
+        values: 1x90
+    promql_expr_test:
+      - eval_time: 90m
+        expr: count by (cluster) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - {labels: '{cluster="one"}', value: 1}
+
+  # A fault that only the validator met. E2 and E3 are repeated after ten
+  # minutes; the next probe and the run itself take some time as well.
+  - name: a rejection that the first repeat corrects does not alert, except for a full retrieval
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="passing", format="restic", condition="MetadataValid", pod="a"}
+        values: 1x9 0x50 1x60
+      - series: arete_condition_state{br="passing", format="restic", condition="SampledIntegrityValid", pod="a"}
+        values: 1x9 0x50 1x60
+      - series: arete_condition_state{br="passing", format="restic", condition="Healthy", pod="a"}
+        values: 1x9 0x50 1x60
+      - series: arete_condition_state{br="full", format="restic", condition="FullRetrievalCompleted", pod="a"}
+        values: 1x9 0x50 stale 0x60
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AreteFullRetrievalFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, br: full, format: restic, condition: FullRetrievalCompleted}
+            exp_annotations:
+              summary: "BackupRepository full E4 (full retrieval) failing"
+              description: |
+                arete's full-retrieval validator is failing on
+                full. Inspect the latest E4 Job in the
+                namespace of the credentials Secret, within ten minutes of its end.
+                A short fault that only the validator met, such as a connection that
+                broke, is reported in the same way. To find out, repeat the run (it
+                downloads the whole backup):
+                kubectl annotate br full arete.io/force-e4=$(date -u +%Y-%m-%dT%H:%M:%SZ) --overwrite
+    promql_expr_test:
+      - eval_time: 61m # during a restart of the manager
+        expr: count by (br) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - {labels: '{br="full"}', value: 1}
+      - eval_time: 120m
+        expr: count by (br) (count_over_time(ALERTS{alertstate="firing"}[2h]))
+        exp_samples:
+          - {labels: '{br="full"}', value: 1}
+
+  # Without the controller every series of arete ends, and with them the alerts
+  # about repositories. The number of workers per controller is exported from
+  # the start of the controllers on, with or without a BackupRepository.
+  - name: arete is gone
+    interval: 1m
+    input_series:
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x89 stale
+      - series: arete_condition_state{br="broken", format="restic", condition="Healthy", pod="a"}
+        values: 0x89 stale
+      # Another operator with a controller of a similar name proves nothing.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepository", pod="other"}
+        values: 1x300
+    alert_rule_test:
+      - eval_time: 105m
+        alertname: AreteNotRunning
+        exp_alerts: []
+      - eval_time: 115m
+        alertname: AreteNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: "arete is not running, so nobody checks the backups"
+              description: |
+                For 20 minutes the metrics of arete's controllers have been missing or
+                have disappeared again and again. Until this is resolved the other
+                alerts of arete are silent, and an alert about a repository that
+                resolved in this time says nothing about its backups. Either the
+                manager does not run, keeps restarting or does not get the leader
+                election lease (kubectl get pods -A -l app.kubernetes.io/name=arete),
+                or Prometheus cannot read its metrics.
+    promql_expr_test:
+      - eval_time: 80m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteBackupRepositoryUnhealthy"}'
+            value: 1
+      # It lasts until arete is back.
+      - eval_time: 300m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteNotRunning"}'
+            value: 1
+
+  - name: a new installation without a BackupRepository does not alert
+    interval: 1m
+    input_series:
+      # Prometheus knows the rules a few minutes before it finds the manager.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: _x5 1x200
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []
+
+  - name: one interruption and single failed scrapes do not alert
+    interval: 1m
+    input_series:
+      # The node fails: eight minutes until another pod works. Later one scrape
+      # in ten fails.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x59 stale
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="b"}
+        values: _x68 1x59 stale 1x8 stale 1x8 stale 1x8 stale 1x8 stale 1x8 stale 1x60
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []
+
+  - name: a manager that crashes again and again alerts
+    interval: 1m
+    input_series:
+      # Two minutes of work, then five minutes of back-off.
+      - series: controller_runtime_max_concurrent_reconciles{controller="backuprepositoryconditional", pod="a"}
+        values: 1x59 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale _x4 1x1 stale
+    promql_expr_test:
+      - eval_time: 90m
+        expr: count by (alertname) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteNotRunning"}'
+            value: 1
+
+  - name: a Prometheus that keeps only arete's own metrics does not alert
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="good", format="restic", condition="Healthy", pod="a"}
+        values: 1x200
+    promql_expr_test:
+      - eval_time: 200m
+        expr: count_over_time(ALERTS{alertstate="firing"}[200m])
+        exp_samples: []

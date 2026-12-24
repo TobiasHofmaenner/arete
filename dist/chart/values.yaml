@@ -70,8 +70,9 @@ metrics:
 prometheus:
   enable: false
   # rules: install the bundled PrometheusRule with arete-specific alerts.
-  # Independent of the ServiceMonitor — you can scrape via your own
-  # ServiceMonitor while still consuming the canned alerts.
+  # Independent of prometheus.enable: you can use the alerts and scrape arete
+  # with a ServiceMonitor of your own. The alert AreteNotRunning fires when
+  # Prometheus does not get arete's metrics, also because nothing scrapes them.
   rules:
     enable: false
     # additionalLabels lets the rules satisfy your Prometheus operator's
@@ -104,9 +105,12 @@ backupRepositoryConditional:
 validationJobs:
   # How many validation Jobs may run in the cluster at the same time, from 1 to
   # 64. Repositories that are due wait for a free slot: a validation forced
-  # through an annotation goes first, then the one that has waited longest.
+  # through an annotation goes first, then the one whose last validation Job
+  # ended longest ago. A run that hangs keeps its slot until its deadline.
+  # Add up run time / interval over all repositories and levels, and keep the
+  # sum well below this number.
   # What waits is exported as arete_validation_waiting_since_timestamp_seconds
-  # and raises the alert AreteValidationWaiting after two hours.
+  # and raises the alert AreteValidationWaiting after two and a half hours.
   maxConcurrent: 4
   # Requests and limits of the validator container.
   #
@@ -128,10 +132,10 @@ validationJobs:
 # [VALIDATOR IMAGES]: Per-format images the controller spawns as Jobs for
 # E2 metadata validation, E3 sampled retrieval, and E4 full retrieval.
 #
-# Per ADR-023's strict-contract / always-latest-pinned strategy, these are
-# pinned per arete release (via the chart) — customers don't override them.
-# Bumping arete bumps the validators, which doubles as a forward-compat
-# canary for producer upgrades.
+# They are pinned per arete release. Keep the tags: arete is tested with these
+# versions. The repositories can point to a mirror. Upgrading arete upgrades
+# the validators, so a repository that a newer tool can no longer read is
+# noticed before the producer is upgraded.
 #
 # wal-g: image built by arete CI alongside the controller (no official
 #        upstream Docker image exists). Tag falls back to .Chart.AppVersion.

@@ -65,12 +65,14 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
+# The rules are rendered without the ServiceMonitor: prometheus.rules.enable
+# alone has to install them.
 .PHONY: test-alerts
 test-alerts: promtool ## Unit-test the Helm chart's alerting rules (needs helm).
 	"$(HELM)" template arete dist/chart -s templates/prometheus/rules.yaml \
-		--set prometheus.enable=true --set prometheus.rules.enable=true \
+		--set prometheus.enable=false --set prometheus.rules.enable=true \
 		| sed -n '/^spec:$$/,$$ s/^  //p' > "$(LOCALBIN)/alerts.yaml"
-	"$(PROMTOOL)" test rules test/alerts/rules_test.yaml
+	"$(PROMTOOL)" test rules test/alerts/*_test.yaml
 
 KIND_CLUSTER ?= arete-test-e2e
 # Node image of the test cluster, for example kindest/node:v1.35.8. Empty means
@@ -87,9 +89,13 @@ setup-test-e2e: kind ## Set up a Kind cluster for e2e tests if it does not exist
 			"$(KIND)" create cluster --name "$(KIND_CLUSTER)" $(if $(KIND_NODE_IMAGE),--image "$(KIND_NODE_IMAGE)") ;; \
 	esac
 
+.PHONY: test-validators
+test-validators: ## Test arete with the real restic, wal-g and versitygw, without a cluster. They must be in PATH; PostgreSQL must be installed.
+	go test -count=1 -tags=e2e ./test/validators/ -v
+
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CLUSTER)" go test -tags=e2e ./test/e2e/ -v -ginkgo.v
+test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests (needs helm). Expected an isolated environment using Kind.
+	KIND="$(KIND)" KIND_CLUSTER="$(KIND_CLUSTER)" go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 20m
 	$(MAKE) cleanup-test-e2e
 
 .PHONY: cleanup-test-e2e

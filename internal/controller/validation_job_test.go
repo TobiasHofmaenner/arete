@@ -339,7 +339,8 @@ func TestOutOfMemory_SurvivesAFailedRequest(t *testing.T) {
 // timestamp, the inventory and Healthy. A run without a verdict, or one that
 // waits, must not move it towards "empty".
 func TestRestoreDecision_UnaffectedByRunsWithoutVerdict(t *testing.T) {
-	r, br := waitingRepository(t, "decision", runningJobOf(namedRepository("other", time.Hour)))
+	other := namedRepository("other", time.Hour)
+	r, br := waitingRepository(t, "decision", other, runningJobOf(other))
 	oomJob := failedJobWithLimit(labelLevelE2, br)
 	oomJob.Labels[labelOwnerName] = br.Name
 	for _, o := range []client.Object{oomJob, killedPod(oomJob, "OOMKilled")} {

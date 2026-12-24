@@ -1,4 +1,3 @@
-{{- if .Values.rbac.enable }}
 # This rule is not used by the project arete itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
@@ -10,13 +9,14 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    {{- include "chart.labels" . | nindent 4 }}
-  name: conditionalconfig-viewer-role
+    app.kubernetes.io/name: arete
+    app.kubernetes.io/managed-by: kustomize
+  name: backuprepositoryconditional-viewer-role
 rules:
 - apiGroups:
   - arete.arete.io
   resources:
-  - conditionalconfigs
+  - backuprepositoryconditionals
   verbs:
   - get
   - list
@@ -24,7 +24,6 @@ rules:
 - apiGroups:
   - arete.arete.io
   resources:
-  - conditionalconfigs/status
+  - backuprepositoryconditionals/status
   verbs:
   - get
-{{- end -}}

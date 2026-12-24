@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -79,7 +81,7 @@ func startLifecycle(t *testing.T, br *aretev1alpha1.BackupRepository, objs ...cl
 		return io.NopCloser(strings.NewReader(l.logs)), nil
 	}
 	l.r.Client = fake.NewClientBuilder().WithScheme(l.r.Scheme).
-		WithStatusSubresource(&aretev1alpha1.BackupRepository{}).
+		WithStatusSubresource(&aretev1alpha1.BackupRepository{}, &aretev1alpha1.BackupRepositoryConditional{}).
 		WithObjects(append(objs, br, creds)...).
 		WithIndex(&corev1.Event{}, "involvedObject.uid", func(o client.Object) []string {
 			return []string{string(o.(*corev1.Event).InvolvedObject.UID)}
@@ -91,6 +93,7 @@ func startLifecycle(t *testing.T, br *aretev1alpha1.BackupRepository, objs ...cl
 						return l.refuseJobs
 					}
 					obj.SetCreationTimestamp(metav1.Now())
+					obj.SetUID(types.UID(obj.GetName()))
 				}
 				return c.Create(ctx, obj, opts...)
 			},
@@ -126,8 +129,11 @@ func (l *lifecycle) reconcile() *aretev1alpha1.BackupRepository {
 func (l *lifecycle) update(change func(*aretev1alpha1.BackupRepository)) {
 	l.t.Helper()
 	br := l.get()
+	before := br.DeepCopy()
 	change(br)
-	br.Generation++ // the API server does this
+	if !reflect.DeepEqual(before.Spec, br.Spec) {
+		br.Generation++ // the API server does this
+	}
 	if err := l.r.Update(context.Background(), br); err != nil {
 		l.t.Fatal(err)
 	}
@@ -224,7 +230,7 @@ var quotaExceeded = apierrors.NewForbidden(
 	schema.GroupResource{Group: "batch", Resource: "jobs"}, "x", errors.New("exceeded quota: small"))
 
 func TestReconcile_HealthIsLostAndRegained(t *testing.T) {
-	l := startLifecycle(t, e2Only("lifecycle", time.Now().Add(-7*time.Hour)))
+	l := startLifecycle(t, e2Only("lifecycle", time.Now().Add(-9*time.Hour))) // expired
 
 	l.refuseJobs = quotaExceeded
 	br := l.reconcile()
@@ -517,11 +523,34 @@ func TestConditional_LapsedResultMakesNoDecision(t *testing.T) {
 	setCond(pending, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
 	setCond(pending, aretev1alpha1.ConditionBackupComplete, condUnknown(aretev1alpha1.ReasonWALNotYetArchived, "x"))
 
+	// The run that should have renewed the result was stopped.
+	interrupted := unknown(e2Only("interrupted", t0), aretev1alpha1.ReasonValidationOverdue)
+	interrupted.Status.VerifiedLastValidationAt = mtime(t1)
+
+	// The API server does not store when that was: its CRD is older.
+	unrecorded := unknown(e2Only("unrecorded", t0), aretev1alpha1.ReasonValidationOverdue)
+	unrecorded.Status.VerifiedLastSuccessfulValidationAt = nil
+
+	// The first validator at the new location never started.
+	movedTried := unknown(moved.DeepCopy(), aretev1alpha1.ReasonValidatorImagePullFailed)
+	movedTried.Name = "moved-tried"
+	movedTried.Status.VerifiedLastValidationAt = mtime(t1)
+
+	// A full retrieval, the first one, may have rejected the repository.
+	lost := unknown(e2Only("lost", t0), aretev1alpha1.ReasonValidationResultLost)
+	setCond(lost, aretev1alpha1.ConditionMetadataValid, condTrue(aretev1alpha1.ReasonProbeSucceeded, "x"))
+	setCond(lost, aretev1alpha1.ConditionFullRetrievalCompleted, condUnknown(aretev1alpha1.ReasonValidationResultLost, "x"))
+	lost.Status.LastFullRetrieval = &aretev1alpha1.FullRetrievalStatus{CompletedAt: *mtime(t1)}
+
 	for name, br := range map[string]*aretev1alpha1.BackupRepository{
 		"expired":     unknown(e2Only("expired", t0), aretev1alpha1.ReasonValidationOverdue),
+		"unrecorded":  unrecorded,
+		"moved tried": movedTried,
+		"interrupted": interrupted,
 		"not started": unknown(e2Only("blocked", t0), aretev1alpha1.ReasonValidationJobRefused),
 		"moved":       unknown(moved, aretev1alpha1.ReasonLocationChanged),
 		"pending":     pending,
+		"result lost": lost,
 	} {
 		t.Run(name+", no decision yet", func(t *testing.T) {
 			brc := decide(t, br.DeepCopy(), "")
