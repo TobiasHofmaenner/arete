@@ -106,7 +106,9 @@ validationJobs:
   # How many validation Jobs may run in the cluster at the same time, from 1 to
   # 64. Repositories that are due wait for a free slot: a validation forced
   # through an annotation goes first, then the one whose last validation Job
-  # ended longest ago.
+  # ended longest ago. A run that hangs keeps its slot until its deadline.
+  # Add up run time / interval over all repositories and levels, and keep the
+  # sum well below this number.
   # What waits is exported as arete_validation_waiting_since_timestamp_seconds
   # and raises the alert AreteValidationWaiting after two and a half hours.
   maxConcurrent: 4

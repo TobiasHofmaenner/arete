@@ -26,7 +26,7 @@ of the GitHub release.
 - Chart value `validationJobs.maxConcurrent` (`--max-concurrent-validations`):
   how many validation Jobs may run in the cluster at the same time, 4 by
   default, from 1 to 64. The repository whose last validation Job ended longest
-  ago goes first, so one that cannot be validated does not hold up the others. A
+  ago goes first, and within a repository the level that has been due longest. A
   Job whose validator has not started after ten minutes gives its slot back. Jobs
   that somebody else creates with a copied owner reference do not use up the limit.
 - Chart value `validationJobs.resources` (`--validation-job-resources`): requests
@@ -237,6 +237,9 @@ of the GitHub release.
   needs a current status of the location in the spec, asks the store again right
   before it applies the manifest, and otherwise waits with the reason
   `RepositoryUnproven`.
+- A `BackupRepositoryConditional` keeps its decision when its `BackupRepository`
+  is deleted and created again. Before, it applied `whenDegraded` until the new
+  object was probed for the first time.
 - A `BackupRepositoryConditional` that is being deleted no longer applies its
   manifest again while Kubernetes deletes the object it created.
 - A listing that was cut off between two pages counted as complete, with a

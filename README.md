@@ -114,7 +114,7 @@ A pod gets ten minutes to start before arete reports that it does not, so a shor
 
 A run that is due and waits for its turn (see [Validation Jobs](#validation-jobs)) changes nothing until the last result expires.
 
-**Expiry.** A good result expires when no newer one has replaced it after the level's interval, plus one `probeInterval`, two hours of waiting for its turn, and the deadline of the Job (30 minutes, one hour for E4). With `metadataValidationInterval: 6h` and `probeInterval: 10m` that is 8 h 40 min after the last success. A scheduled E4 whose last run was not successful gets one more day, because it is repeated only after a day. If the repetition gives no answer either, the result expires. The message then also says what the due run waits for. Without `fullRetrievalInterval`, a full retrieval is started by hand only and its result does not expire.
+**Expiry.** A good result expires when no newer one has replaced it after the level's interval, plus one `probeInterval`, two hours of waiting for its turn, and the deadline of the Job (30 minutes, one hour for E4). With `metadataValidationInterval: 6h` and `probeInterval: 10m` that is 8 h 40 min after the last success. A scheduled E4 whose last run was not successful gets one more day, because it is repeated only after a day. If the repetition gives no answer either, the result expires. The message then also says what the due run waits for. Without `fullRetrievalInterval`, a full retrieval is started by hand only and its result does not expire. The same goes for the last result when you remove `fullRetrievalInterval` from the spec: if the last scheduled run gave no answer, start one by hand.
 
 **Location.** Results belong to the repository they were obtained from: format, endpoint, bucket and prefix. When one of these changes, arete drops the results of the old location, ignores validations of it that are still running, and validates the new one. `status.observedLocation` names the location the status describes.
 
@@ -374,7 +374,9 @@ E2 to E4 run as Kubernetes Jobs in the namespace of the credentials Secret, owne
 
 **How many run at once.** At most one per repository, and at most `validationJobs.maxConcurrent` in the cluster (default 4, from 1 to 64). What counts is how many existing repositories have a Job running, so Jobs that somebody else creates with a copied owner reference cannot use up the limit. The number is read from the API server before each start, so the limit also holds after a restart of the controller. A Job whose validator has not started after ten minutes gives its slot back. If the validator starts after all, it runs in addition to the limit.
 
-When all slots are taken, a repository with a pending force annotation goes first, then the one whose last validation Job ended longest ago, at any level. A repository that cannot be validated therefore does not hold up the others. After an installation, when everything is due at once, the waiting repositories get their first E2 one after the other, then their first E3, then their first E4. If the first runs of a level take more than two hours together, for example because many full retrievals are due at once, `AreteValidationWithoutResult` fires for the repositories that still wait. Enable that level in steps, or raise the limit.
+When all slots are taken, a repository with a pending force annotation goes first, then the one whose last validation Job ended longest ago, at any level. A repository whose validation keeps failing therefore moves back in the queue after each run. A run that hangs keeps its slot until its deadline: 30 minutes, or one hour for E4. Within a repository, the level that has been due longest goes first, so a level with a short interval does not keep the others from running. After an installation, when everything is due at once, the waiting repositories get their first E2 one after the other, then their first E3, then their first E4. If the first runs of a level take more than two hours together, for example because many full retrievals are due at once, `AreteValidationWithoutResult` fires for the repositories that still wait. Enable that level in steps, or raise the limit.
+
+**How high to set it.** For each repository and level, divide the usual run time by the interval, and add up the results: that is the number of slots in use on average. Keep it well below the limit, because runs do not spread evenly and some last until their deadline. For example, 60 repositories with an E2 of two minutes every six hours and an E3 of ten minutes every day use 60 × (2/360 + 10/1440) = 0.75 slots. When `AreteValidationWaiting` fires with `LimitReached` for many repositories, raise the limit or make the intervals longer.
 
 While a due validation has not started, `arete_validation_waiting_since_timestamp_seconds` says since when and why:
 
@@ -425,6 +427,8 @@ This makes E2 due, and E3 if it is enabled, whatever their interval says. They r
 
 When all Jobs have finished, the value is recorded in `status.lastForceRevalidatedAt`, so the same annotation starts nothing again. A run that ended without a result counts as well and is [repeated](#what-a-validation-condition-says) soon. Use it after a change that arete cannot notice by itself, for example a repair of the repository.
 
+A Job that is running when you annotate counts too, although it may have read the repository before your change. Set the annotation when no validation Job of the repository is running, or set it again after that Job has ended.
+
 ### `arete.io/force-e4`
 
 Annotate a `BackupRepository` to trigger a one-shot E4 (full retrieval) Job, bypassing the `fullRetrievalInterval` schedule entirely:
@@ -443,7 +447,7 @@ Kubernetes deletes a finished Job after ten minutes. If arete did not read the r
 
 If the `credentialsSecret` referenced by a `BackupRepository` briefly disappears (for example while its namespace is deleted and recreated) the controller does *not* immediately flip the BR to unhealthy. It tolerates a 60-second gap, requeueing every 30s. Beyond that window, `Reachable` flips to `False` (with reason `CredentialsUnavailable`) but `MetadataValid` / `SampledIntegrityValid` / `FullRetrievalCompleted` keep their last result until it expires, and `BackupComplete` keeps its last result: a credentials gap is an *observability* problem, not evidence the repo data has rotted. Once credentials return and validation runs, conditions refresh through the normal path.
 
-The `BackupRepositoryConditional` controller cooperates with this: when a BR's `Healthy` rollup is `Unknown` (vs definitively `False`) and the BRC has a prior successful decision, the BRC preserves that decision rather than flipping to `whenDegraded` — preventing the recovery path from being torn down by the very disturbance it's recovering from.
+The `BackupRepositoryConditional` controller cooperates with this: when a BR's `Healthy` rollup is `Unknown`, or absent because the BR has just been created again (vs definitively `False`), and the BRC has a prior successful decision, the BRC preserves that decision rather than flipping to `whenDegraded` — preventing the recovery path from being torn down by the very disturbance it's recovering from.
 
 ## Design rationale
 
