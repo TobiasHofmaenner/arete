@@ -23,6 +23,7 @@ import (
 	"hash/fnv"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,14 +40,16 @@ import (
 // repository. It is by far the heaviest load arete puts on a store, so
 //
 //   - one repository at a time is listed, in the order in which they asked
-//     (listingQueue),
+//     (listingQueue). The check of the newest wal-g base backup, whose listing
+//     can be nearly as long, takes part in this (probeWalg),
 //   - every repository has its own fixed point in the interval at which its
 //     listing comes due (nextInventory),
 //   - one walk serves both consumers, the inventory and the WAL sample of E3
 //     (walkRepository).
 
-// inventoryTimeout bounds one full listing, and with it how long a store that
-// stops answering can keep the other repositories waiting.
+// inventoryTimeout bounds one full listing. Together with walgCheckTimeout it
+// is how long a store that stops answering can keep the other repositories
+// waiting.
 const inventoryTimeout = 10 * time.Minute
 
 // inventoryRetryInterval is how long arete waits before listing a repository
@@ -75,12 +78,16 @@ type listingQueue struct {
 	wake chan event.GenericEvent
 }
 
-// start reports whether the named repository may be listed now. If not, the
-// repository is in the line afterwards. A true must be followed by leave.
+// start reports whether the named repository may be listed now, which stays
+// true until leave. If not, the repository is in the line afterwards. A true
+// must be followed by leave.
 func (q *listingQueue) start(name string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.running == name {
+		return true
+	}
 	if !slices.Contains(q.waiting, name) {
 		q.waiting = append(q.waiting, name)
 	}
@@ -181,9 +188,9 @@ func nextInventory(name string, interval time.Duration, last time.Time) time.Tim
 type fullListing struct {
 	inventory *aretev1alpha1.InventoryStatus
 
-	// walSample names randomly chosen WAL segments, as many as E3 is to
+	// walSample holds randomly chosen WAL segments, as many as E3 is to
 	// retrieve, or all of them if there are fewer. wal-g only.
-	walSample []string
+	walSample []walgSample
 }
 
 // listRepository lists the repository in full if it is its turn, and returns
@@ -227,7 +234,7 @@ func (r *BackupRepositoryReconciler) listRepository(
 	// E3 stays due as long as there is nothing to sample. That must not walk
 	// the repository on every probe.
 	if !due {
-		found, err := holdsObjects(ctx, client, br.Spec.S3.Bucket, br.Spec.S3.Prefix+walDir)
+		found, err := holdsObjects(ctx, client, br.Spec.S3.Bucket, br.Spec.S3.Prefix+"/"+walgWALDir)
 		if err != nil {
 			return nil, err
 		}
@@ -271,9 +278,6 @@ func holdsObjects(ctx context.Context, client *minio.Client, bucket, prefix stri
 	return false, ctx.Err()
 }
 
-// walDir is where wal-g keeps the WAL segments, below the prefix.
-const walDir = "/wal_005/"
-
 // walkRepository lists every object under the prefix once. From that it
 // computes the inventory and, for wal-g, draws the sample E3 retrieves.
 //
@@ -293,10 +297,11 @@ func walkRepository(
 	if spec.Format == aretev1alpha1.BackupFormatWalg && spec.SampledRetrievalObjects != nil {
 		sampleSize = int(*spec.SampledRetrievalObjects)
 	}
-	walPrefix := spec.S3.Prefix + walDir
+	walPrefix := spec.S3.Prefix + "/" + walgWALDir
 
 	var (
-		sample         []string
+		sample         []walgSample
+		last           walgSegment
 		segments       int
 		bytes          int64
 		oldest, newest time.Time
@@ -317,12 +322,19 @@ func walkRepository(
 		if inv.ObjectCount == 1 || obj.LastModified.After(newest) {
 			newest = obj.LastModified
 		}
-		if name, ok := walgSegmentName(obj.Key, walPrefix); ok && sampleSize > 0 {
+		if sampleSize == 0 {
+			continue
+		}
+		// In name order, so the first segment seen of a timeline is its lowest,
+		// and the same segment with a second suffix follows directly.
+		if seg, ok := parseWalgSegment(strings.TrimPrefix(obj.Key, walPrefix)); ok && seg != last {
+			s := walgSample{walgSegment: seg, first: seg.timeline != last.timeline}
+			last = seg
 			segments++
 			if len(sample) < sampleSize {
-				sample = append(sample, name)
+				sample = append(sample, s)
 			} else if i := rand.IntN(segments); i < sampleSize {
-				sample[i] = name
+				sample[i] = s
 			}
 		}
 	}
@@ -338,7 +350,8 @@ func walkRepository(
 		inv.NewestObject = &metav1.Time{Time: newest}
 	}
 	inv.ObservedAt = new(metav1.Now())
-	slices.Sort(sample) // readable order in the Job's command line
+	// A fixed order makes the Job's command line readable.
+	slices.SortFunc(sample, func(a, b walgSample) int { return strings.Compare(a.String(), b.String()) })
 	return &fullListing{inventory: inv, walSample: sample}, nil
 }
 

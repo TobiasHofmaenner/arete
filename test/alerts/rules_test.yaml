@@ -45,6 +45,8 @@ tests:
         values: -1x60
       - series: arete_condition_state{br="blocked", format="restic", condition="MetadataValid", pod="b"}
         values: _x59 -1x100
+      - series: arete_condition_state{br="unchecked", format="wal-g", condition="BackupComplete", pod="b"}
+        values: -1x160
       # Good, rejected, and without an answer for an hour only.
       - series: arete_condition_state{br="good", format="restic", condition="MetadataValid", pod="b"}
         values: 1x160
@@ -68,6 +70,15 @@ tests:
                 the backup, but nothing proves that it is good either. The reason
                 and message of the condition name the cause:
                 kubectl describe br blocked
+          - exp_labels: {severity: critical, br: unchecked, format: wal-g, condition: BackupComplete}
+            exp_annotations:
+              summary: "BackupRepository unchecked has no current result for BackupComplete"
+              description: |
+                arete could not validate unchecked (format wal-g)
+                for over 2h: BackupComplete is Unknown. This is not a verdict on
+                the backup, but nothing proves that it is good either. The reason
+                and message of the condition name the cause:
+                kubectl describe br unchecked
     promql_expr_test:
       # Only a rejection is reported as a failing validation.
       - eval_time: 125m
@@ -122,4 +133,23 @@ tests:
           - labels: '{br="old"}'
             value: 1
           - labels: '{br="never"}'
+            value: 1
+
+  - name: an incomplete base backup alerts, an upload in progress does not
+    interval: 1m
+    input_series:
+      - series: arete_condition_state{br="gap", format="wal-g", condition="BackupComplete", pod="a"}
+        values: 1x10 0x60
+      # Unknown while the last segment is on its way, for up to an hour.
+      - series: arete_condition_state{br="uploading", format="wal-g", condition="BackupComplete", pod="a"}
+        values: 1x10 -1x58 1x10
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: AreteBackupIncomplete
+        exp_alerts: []
+    promql_expr_test:
+      - eval_time: 45m
+        expr: count by (alertname, br) (ALERTS{alertstate="firing"})
+        exp_samples:
+          - labels: '{alertname="AreteBackupIncomplete", br="gap"}'
             value: 1

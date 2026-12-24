@@ -83,6 +83,14 @@ spec:
       name: Newest
       priority: 1
       type: date
+    - jsonPath: .status.conditions[?(@.type=="BackupComplete")].status
+      name: Complete
+      priority: 1
+      type: string
+    - jsonPath: .status.observedNewestWALSegment.archivedAt
+      name: Newest WAL
+      priority: 1
+      type: date
     - jsonPath: .status.conditions[?(@.type=="BucketSecurityValid")].status
       name: Bucket Security
       priority: 1
@@ -230,8 +238,10 @@ spec:
               metadataValidationInterval:
                 description: |-
                   metadataValidationInterval is how often the E2 (format-aware metadata)
-                  validation Job runs (e.g. wal-g backup-list + wal-verify, restic check).
-                  Bounded to [1h, 24h].
+                  validation Job runs (wal-g backup-list, restic check). For wal-g it is
+                  also how often the files of the newest base backup and the WAL behind it
+                  are checked (condition BackupComplete); a new base backup is checked on
+                  the next probe. Bounded to [1h, 24h].
                 type: string
                 x-kubernetes-validations:
                 - message: metadataValidationInterval must be between 1h and 24h
@@ -714,6 +724,33 @@ spec:
                   format, endpoint, bucket and prefix, in a normalised form. When the spec
                   points somewhere else, arete drops the results of the old location.
                 type: string
+              observedNewestWALSegment:
+                description: |-
+                  observedNewestWALSegment is the last WAL segment in the archive, by
+                  timeline and position (wal-g only). Whatever the database wrote after it
+                  is lost if the database is lost now.
+
+                  Its age is information, not a fault. PostgreSQL archives a segment when
+                  it is full, or when archive_timeout expires after a change, so a database
+                  nobody writes to archives nothing for days and loses nothing. arete
+                  cannot tell that case from an archiver that has stopped, so the age does
+                  not influence any condition. Compare it with the write activity of the
+                  database before alerting on it.
+                properties:
+                  archivedAt:
+                    description: archivedAt is when the store received the segment
+                      (LastModified).
+                    format: date-time
+                    type: string
+                  name:
+                    description: |-
+                      name is the segment's 24-digit name (timeline and position), without
+                      the compression suffix.
+                    type: string
+                required:
+                - archivedAt
+                - name
+                type: object
               verifiedLastSampledRetrievalAt:
                 description: |-
                   verifiedLastSampledRetrievalAt is when the most recent E3 run finished,

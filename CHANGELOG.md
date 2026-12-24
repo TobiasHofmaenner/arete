@@ -45,6 +45,17 @@ of the GitHub release.
   result of a level expires.
 - Alert `AreteValidationWithoutResult` (critical): a level has been `Unknown` for
   two hours.
+- Condition `BackupComplete` (wal-g): every file of the newest base backup exists,
+  and the WAL is archived without a gap from its start to the newest segment. It
+  is part of `ValidationHealthy` and `Healthy`, so a repository that was green
+  can turn red after the upgrade. Until its first check it is `Unknown`, and
+  `Healthy` with it. The message names what is missing. Databases with WAL
+  segments of another size than 16 MB need `WALG_PG_WAL_SIZE` in
+  `spec.s3.extraEnv`.
+- Alert `AreteBackupIncomplete` (critical) for that condition.
+- `status.observedNewestWALSegment` and metric
+  `arete_newest_wal_segment_age_seconds`: the last archived WAL segment. Its age
+  influences no condition, because an idle database archives nothing.
 - `arete_validation_runs_total` counts runs that were stopped before they gave
   an answer as `result="incomplete"`. They were counted as `failure`.
 
@@ -108,7 +119,8 @@ of the GitHub release.
   spec was changed while no controller was running.
 - A `BackupRepositoryConditional` that has not decided yet waits while a result
   that was good has expired or cannot be renewed, with the reason
-  `RepositoryUnproven`. It chose `whenDegraded` before.
+  `RepositoryUnproven`. It chose `whenDegraded` before. It also waits while the
+  newest wal-g base backup has not been checked for completeness.
 
 ### Fixed
 
@@ -116,6 +128,11 @@ of the GitHub release.
   number of objects that was too small, down to zero.
 - An inventory of zero objects is checked again on every probe, so a repository
   that has received data no longer counts as empty until the next inventory.
+- A sampled retrieval (E3) of a wal-g repository accepted any file that was not
+  empty, also one that was cut off by a failed decryption. It now compares
+  length, position and timeline in the header of each segment with its name.
+- The sample of E3 could contain upload metadata (`<segment>.json`) in place of a
+  WAL segment, and wal-g downloaded the segments behind each sample as well.
 - A validator pod that is evicted or drained is replaced within the deadline of
   the Job. It used to fail the Job and report the repository as invalid.
 - A missing credentials Secret now also reaches `arete_condition_state`. The

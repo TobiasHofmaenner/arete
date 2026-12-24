@@ -181,8 +181,10 @@ type BackupRepositorySpec struct {
 	ProbeInterval metav1.Duration `json:"probeInterval"`
 
 	// metadataValidationInterval is how often the E2 (format-aware metadata)
-	// validation Job runs (e.g. wal-g backup-list + wal-verify, restic check).
-	// Bounded to [1h, 24h].
+	// validation Job runs (wal-g backup-list, restic check). For wal-g it is
+	// also how often the files of the newest base backup and the WAL behind it
+	// are checked (condition BackupComplete); a new base backup is checked on
+	// the next probe. Bounded to [1h, 24h].
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1h') && duration(self) <= duration('24h')",message="metadataValidationInterval must be between 1h and 24h"
 	// +required
 	MetadataValidationInterval metav1.Duration `json:"metadataValidationInterval"`
@@ -318,6 +320,16 @@ type InventoryStatus struct {
 	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
 }
 
+// WALSegmentStatus identifies one archived WAL segment.
+type WALSegmentStatus struct {
+	// name is the segment's 24-digit name (timeline and position), without
+	// the compression suffix.
+	Name string `json:"name"`
+
+	// archivedAt is when the store received the segment (LastModified).
+	ArchivedAt metav1.Time `json:"archivedAt"`
+}
+
 // GrowthStatus tracks repository growth over a sliding window. Populated
 // once arete has enough history to compute a delta (Pass 3-growth).
 type GrowthStatus struct {
@@ -374,7 +386,13 @@ const (
 	ConditionProbeHealthy = "ProbeHealthy"
 
 	// E2-E4 sub-conditions
-	ConditionMetadataValid          = "MetadataValid"
+	ConditionMetadataValid = "MetadataValid"
+	// BackupComplete (wal-g only) is True when every file of the newest base
+	// backup exists, including those of the backups a delta backup builds on,
+	// and the WAL is archived without a gap from the start of that backup to
+	// the newest archived segment. It is judged by names and sizes, not by
+	// content.
+	ConditionBackupComplete         = "BackupComplete"
 	ConditionSampledIntegrityValid  = "SampledIntegrityValid"
 	ConditionFullRetrievalCompleted = "FullRetrievalCompleted"
 
@@ -418,9 +436,11 @@ const (
 	ReasonBackupLagExceeded     = "BackupLagExceeded"
 	ReasonSizeBudgetExceeded    = "SizeBudgetExceeded"
 
-	// E2-E4 failures: the validator ran and rejected the repository. These
-	// are the only reasons a level is reported as False.
+	// E2-E4 and BackupComplete: the repository was checked and rejected. These
+	// are the only reasons for which these conditions are False.
 	ReasonMetadataValidationFailed = "MetadataValidationFailed"
+	ReasonBackupFilesMissing       = "BackupFilesMissing"
+	ReasonWALSegmentsMissing       = "WALSegmentsMissing"
 	ReasonSampledIntegrityFailed   = "SampledIntegrityFailed"
 	ReasonFullRetrievalFailed      = "FullRetrievalFailed"
 
@@ -457,6 +477,11 @@ const (
 	// ReasonValidationPending: an earlier attempt gave no answer and a new
 	// run is in progress.
 	ReasonValidationPending = "ValidationPending"
+
+	// ReasonWALNotYetArchived: the newest base backup finished a moment ago and
+	// its last WAL segment has not arrived yet. Reported as Unknown for at most
+	// an hour, then as WALSegmentsMissing.
+	ReasonWALNotYetArchived = "WALNotYetArchived"
 
 	// Healthy=Unknown reasons (e.g. E2 not yet shipped, or first cycle pending)
 	ReasonLayerTwoNotYetAvailable = "LayerTwoNotYetAvailable"
@@ -520,6 +545,19 @@ type BackupRepositoryStatus struct {
 	// different repository than before. Unset if that never happened.
 	// +optional
 	LocationChangedAt *metav1.Time `json:"locationChangedAt,omitempty"`
+
+	// observedNewestWALSegment is the last WAL segment in the archive, by
+	// timeline and position (wal-g only). Whatever the database wrote after it
+	// is lost if the database is lost now.
+	//
+	// Its age is information, not a fault. PostgreSQL archives a segment when
+	// it is full, or when archive_timeout expires after a change, so a database
+	// nobody writes to archives nothing for days and loses nothing. arete
+	// cannot tell that case from an archiver that has stopped, so the age does
+	// not influence any condition. Compare it with the write activity of the
+	// database before alerting on it.
+	// +optional
+	ObservedNewestWALSegment *WALSegmentStatus `json:"observedNewestWALSegment,omitempty"`
 
 	// observedInventory is arete's direct measurement of repository contents,
 	// from a full listing. Recomputed once per metadataValidationInterval, at
@@ -638,6 +676,8 @@ const AnnotationForceE4 = "arete.io/force-e4"
 // +kubebuilder:printcolumn:name="Total Size",type=string,priority=1,JSONPath=`.status.observedInventory.totalBytes`
 // +kubebuilder:printcolumn:name="Oldest",type=date,priority=1,JSONPath=`.status.observedInventory.oldestObject`
 // +kubebuilder:printcolumn:name="Newest",type=date,priority=1,JSONPath=`.status.observedInventory.newestObject`
+// +kubebuilder:printcolumn:name="Complete",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="BackupComplete")].status`
+// +kubebuilder:printcolumn:name="Newest WAL",type=date,priority=1,JSONPath=`.status.observedNewestWALSegment.archivedAt`
 // +kubebuilder:printcolumn:name="Bucket Security",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="BucketSecurityValid")].status`
 // +kubebuilder:printcolumn:name="Budget",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="SizeWithinBudget")].status`
 // +kubebuilder:printcolumn:name="Validation",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="ValidationHealthy")].status`

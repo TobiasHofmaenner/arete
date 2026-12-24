@@ -122,35 +122,7 @@ func e3CommandArgsEnv(
 		if len(samples) == 0 {
 			return nil, nil, nil, fmt.Errorf("no WAL segments to sample")
 		}
-		// Fetch each into a tmp file then delete; check file presence
-		// instead of $? because wal-g surfaces prefetcher noise via the
-		// exit code even when the foreground fetch produced a valid file.
-		//
-		// Each segment gets up to two attempts. wal-g's wal-fetch probes
-		// extensions in a fixed order (.gz first), and the CF tunnel in
-		// front of s3-arb returns 403 on the first HEAD of any missing
-		// key, then caches 404 for subsequent probes. wal-g treats 403
-		// as fatal and bails before reaching .br, so the first attempt
-		// reliably fails for every cold-cache key. Attempt 2 hits the
-		// cached 404, wal-g advances past .gz, finds the real .br.
-		// PostgreSQL recovery doesn't see this because it reads
-		// sequentially via the local prefetch cache; only random-sample
-		// fetches like E3 hit fresh keys every time.
-		script := "set +e; for s in " + strings.Join(samples, " ") + "; do " +
-			"  echo fetching $s; " +
-			"  rm -f /tmp/seg; " +
-			"  for attempt in 1 2; do " +
-			"    wal-g wal-fetch \"$s\" /tmp/seg >/dev/null 2>&1; " +
-			"    [ -s /tmp/seg ] && break; " +
-			"    rm -f /tmp/seg; " +
-			"  done; " +
-			"  if [ ! -s /tmp/seg ]; then " +
-			"    echo FETCH_FAILED $s; exit 1; " +
-			"  fi; " +
-			"done; " +
-			"rm -f /tmp/seg; " +
-			"echo OK " + fmt.Sprintf("%d", len(samples)) + " WAL segments verified"
-		return []string{"sh", "-c"}, []string{script}, baseEnv, nil
+		return []string{"sh", "-c"}, []string{e3WalgScript(samples, "/tmp")}, baseEnv, nil
 
 	case aretev1alpha1.BackupFormatRestic:
 		// restic --read-data-subset accepts size-bytes form; approximate
@@ -177,26 +149,86 @@ func e3CommandArgsEnv(
 	return nil, nil, nil, fmt.Errorf("E3 not implemented for format %q", br.Spec.Format)
 }
 
-// walgSegmentName extracts the segment basename if `key` is a regular
-// WAL segment (exactly 24 hex chars, with a single compression extension).
-// Returns ok=false for .backup, .history, .partial, and any other
-// non-segment file types that share the wal_005/ prefix: wal-g wal-fetch
-// only accepts plain segment names. Keys outside listPrefix are not
-// segments either.
-func walgSegmentName(key, listPrefix string) (string, bool) {
-	base := strings.TrimPrefix(key, listPrefix)
-	// Strip the single compression extension (.br / .lzo / .gz / etc.)
-	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
-		base = base[:dot]
-	}
-	if len(base) != 24 {
-		return "", false
-	}
-	for i := range base {
-		c := base[i]
-		if (c < '0' || c > '9') && (c < 'A' || c > 'F') && (c < 'a' || c > 'f') {
-			return "", false
+// walgSample is a WAL segment to fetch at E3.
+type walgSample struct {
+	walgSegment
+	// first is set for the lowest archived segment of its timeline.
+	first bool
+}
+
+// e3WalgScript builds the shell script that fetches the samples one after the
+// other into workDir and checks that each one is the segment it claims to be.
+// The first that is not ends the script with a line naming the segment and
+// the reason.
+//
+// wal-g cannot be relied on to notice a bad segment. When decryption or
+// decompression fails half-way it leaves the part it has already written in
+// place, and it checks the content of prefetched segments only. PostgreSQL
+// starts every segment with a header that states the segment's timeline,
+// position and size, so the script compares those with the name asked for:
+//
+//   - the length is the segment size stated in the header,
+//   - the first two bytes are a WAL page magic, flagged as a segment start,
+//   - the position in the header is the position in the name,
+//   - the timeline in the header is the one in the name. Only the first
+//     segment of a timeline may state an older one, because PostgreSQL copies
+//     its beginning from the timeline it branched off.
+//
+// This proves that the sampled segments can be downloaded, decrypted and
+// decompressed to their full length and are filed under the right name. It
+// does not verify the checksums of the records inside, says nothing about
+// segments that were not sampled, and does not prove that they belong to the
+// same database cluster as the base backup.
+//
+// Each segment gets two attempts. wal-g tries the known suffixes one after
+// the other and gives up on any answer other than "not found". Some S3 front
+// ends answer the first request for a key that does not exist with 403 and
+// only the following ones with 404.
+//
+// WALG_DOWNLOAD_CONCURRENCY=1 turns off wal-g's prefetching, which would
+// download the segments that follow each sample in the background.
+//
+// Kubernetes treats "$$" in arguments as an escape, so the script avoids it.
+func e3WalgScript(samples []walgSample, workDir string) string {
+	names := make([]string, 0, len(samples))
+	var firsts strings.Builder
+	for _, s := range samples {
+		names = append(names, s.String())
+		if s.first {
+			firsts.WriteString(s.String() + " ")
 		}
 	}
-	return base, true
+	return fmt.Sprintf(`work='%s'; firsts=' %s'
+# check <segment>: print why $work/seg is not that segment, or nothing.
+check() {
+  if [ ! -s "$work/seg" ]; then echo "not fetched, wal-g says: $(tail -n 1 "$work/log")"; return; fi
+  length=$(wc -c < "$work/seg")
+  # The header as 32-bit little-endian numbers: magic and flags, timeline,
+  # position (low, high), two more, system identifier (2), segment size.
+  set -- "$1" $(od -An -v -tu4 -N36 "$work/seg")
+  if [ $# -ne 10 ]; then echo "only $length bytes long"; return; fi
+  magic=$(($2 %% 65536 / 256)); long=$(($2 / 131072 %% 2))
+  if [ $magic -lt 208 ] || [ $magic -gt 223 ] || [ $long -ne 1 ]; then echo "does not start with a WAL segment header"; return; fi
+  if [ $length -ne ${10} ]; then echo "$length bytes long instead of ${10}"; return; fi
+  low=${1#????????????????}; high=${1#????????}; high=${high%%????????}; timeline=${1%%????????????????}
+  if [ $5 -ne $((0x$high)) ] || [ $4 -ne $((0x$low * length)) ]; then
+    echo "holds WAL position $(printf '%%X/%%08X' $5 $4), which belongs to another segment"; return
+  fi
+  [ $3 -eq $((0x$timeline)) ] && return
+  case "$firsts" in *" $1 "*) [ $3 -gt 0 ] && [ $3 -lt $((0x$timeline)) ] && return ;; esac
+  echo "belongs to timeline $(printf '%%08X' $3)"
+}
+for s in %s; do
+  echo "fetching $s"
+  for attempt in 1 2; do
+    rm -f "$work/seg"
+    WALG_DOWNLOAD_CONCURRENCY=1 wal-g wal-fetch "$s" "$work/seg" > "$work/log" 2>&1
+    problem=$(check "$s")
+    [ -z "$problem" ] && break
+  done
+  rm -f "$work/seg"
+  if [ -n "$problem" ]; then echo "WAL segment $s: $problem"; exit 1; fi
+done
+echo "OK %d WAL segments verified"
+`, workDir, firsts.String(), strings.Join(names, " "), len(samples))
 }

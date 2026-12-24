@@ -124,6 +124,11 @@ type BackupRepositoryReconciler struct {
 	// successful one was made is in status.observedInventory.
 	lastListings sync.Map
 
+	// walgChecks holds, per BR name, the last completeness check of a wal-g
+	// repository (value: walgCheck). In memory only: after a restart every
+	// repository is checked again when its turn comes.
+	walgChecks sync.Map
+
 	// queue orders the repositories that wait for a validation slot.
 	queue validationQueue
 
@@ -163,7 +168,7 @@ type BackupRepositoryReconciler struct {
 func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	// A repository that does not end this reconcile waiting for a full listing
+	// A repository that does not end this reconcile waiting for a long listing
 	// ends its turn or gives up its place in the line. One that was deleted,
 	// became unreachable or is no longer due can therefore not block others.
 	waiting := false
@@ -180,6 +185,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// deleted repository does not keep reporting its last values.
 			r.credsTransient.Delete(req.NamespacedName)
 			r.lastListings.Delete(req.Name)
+			r.walgChecks.Delete(req.Name)
 			r.legacyClaimsChecked.Delete(req.Name)
 			r.queue.leave(req.Name)
 			aretemetrics.DeleteRepository(req.Name)
@@ -275,7 +281,7 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	due := r.inventoryDue(&br, known, time.Now())
 	list := sync.OnceValues(func() (*fullListing, error) {
 		l, err := r.listRepository(ctx, &br, creds, known, due, &probe, forceTS)
-		waiting = errors.Is(err, errListingQueued)
+		waiting = waiting || errors.Is(err, errListingQueued)
 		// A listing made for E3 must not announce an empty repository ahead
 		// of the inventory's own schedule: "no objects" decides whether
 		// something is initialised instead of restored.
@@ -286,6 +292,9 @@ func (r *BackupRepositoryReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	})
 	if due && probe.Reachable {
 		_, _ = list() // listRepository logs what went wrong
+	}
+	if r.probeWalg(ctx, &br, creds, &probe, forceTS, time.Now()) {
+		waiting = true
 	}
 
 	// Validation Jobs (E2 to E4).
@@ -571,6 +580,13 @@ func publishMetrics(br *aretev1alpha1.BackupRepository) {
 		aretemetrics.BackupAgeSeconds.DeleteLabelValues(br.Name, format)
 	}
 
+	if wal := br.Status.ObservedNewestWALSegment; wal != nil {
+		aretemetrics.NewestWALSegmentAgeSeconds.WithLabelValues(br.Name, format).
+			Set(time.Since(wal.ArchivedAt.Time).Seconds())
+	} else {
+		aretemetrics.NewestWALSegmentAgeSeconds.DeleteLabelValues(br.Name, format)
+	}
+
 	if e4 := br.Status.LastFullRetrieval; e4 != nil {
 		aretemetrics.E4ThroughputBPS.WithLabelValues(br.Name, format).Set(float64(e4.ThroughputBytesPerSec))
 		aretemetrics.E4BytesTransferred.WithLabelValues(br.Name, format).Set(float64(e4.BytesTransferred))
@@ -632,6 +648,7 @@ var allConditionTypes = []string{
 	aretev1alpha1.ConditionSizeWithinBudget,
 	aretev1alpha1.ConditionProbeHealthy,
 	aretev1alpha1.ConditionMetadataValid,
+	aretev1alpha1.ConditionBackupComplete,
 	aretev1alpha1.ConditionSampledIntegrityValid,
 	aretev1alpha1.ConditionFullRetrievalCompleted,
 	aretev1alpha1.ConditionValidationHealthy,
@@ -1050,6 +1067,7 @@ func (r *BackupRepositoryReconciler) recordCredentialsFailure(
 	r.applyConditions(br, conditionInputs{
 		reachable:              condFalse(aretev1alpha1.ReasonCredentialsUnavailable, credErr.Error()),
 		metadataValid:          settleLevel(br, e2Level(br), levelOutcome{wait: waits[labelLevelE2]}, now.Time),
+		backupComplete:         preservedCondition(br, aretev1alpha1.ConditionBackupComplete),
 		sampledIntegrityValid:  settleLevel(br, e3Level(br), levelOutcome{wait: waits[labelLevelE3]}, now.Time),
 		fullRetrievalCompleted: settleLevel(br, e4Level(br), levelOutcome{wait: waits[labelLevelE4]}, now.Time),
 	})
@@ -1134,6 +1152,7 @@ func (r *BackupRepositoryReconciler) applyStatus(
 			condFromBool(p.BucketSecurityValid, p.BucketSecurityReason, p.BucketSecurityMessage)),
 		backupCurrent:          backupCurrentCondition(br, p, now.Time),
 		metadataValid:          metadataValid,
+		backupComplete:         p.BackupComplete,
 		e2JobActive:            e2.jobActive,
 		e2Wait:                 e2.wait,
 		sampledIntegrityValid:  sampledIntegrityValid,
@@ -1173,6 +1192,9 @@ type conditionInputs struct {
 	// e2Wait is set while an E2 run is due and has not started. It explains
 	// the Unknown in the no-result case. Same for e3Wait and e4Wait.
 	e2Wait *validationWait
+	// backupComplete is the last completeness check of a wal-g repository.
+	// nil removes the condition: other formats have no such check.
+	backupComplete *metav1.Condition
 	// sampledIntegrityValid: same shape as metadataValid but for E3.
 	// Combined with "is E3 enabled at all" decides whether to emit the
 	// condition.
@@ -1237,6 +1259,12 @@ func (r *BackupRepositoryReconciler) applyConditions(
 			"no E2 validation has completed yet"+in.e2Wait.note()))
 	}
 
+	if in.backupComplete != nil {
+		setCondition(cs, aretev1alpha1.ConditionBackupComplete, in.backupComplete)
+	} else {
+		removeCondition(cs, aretev1alpha1.ConditionBackupComplete)
+	}
+
 	// SampledIntegrityValid (E3): present only if E3 enabled. Preserve
 	// latest result if available; otherwise distinguish "Job in flight"
 	// from "no E3 has run yet."
@@ -1294,6 +1322,7 @@ func (r *BackupRepositoryReconciler) applyConditions(
 
 	validationHealthy := rollupAND(*cs,
 		aretev1alpha1.ConditionMetadataValid,
+		aretev1alpha1.ConditionBackupComplete,        // skipped if absent
 		aretev1alpha1.ConditionSampledIntegrityValid, // skipped if absent
 		aretev1alpha1.ConditionFullRetrievalCompleted,
 	)
@@ -1336,6 +1365,7 @@ func applyProbeToStatus(st *aretev1alpha1.BackupRepositoryStatus, p probeResult)
 		if p.LatestBackup != nil || p.DetectedFormat == string(aretev1alpha1.BackupFormatWalg) {
 			st.ClaimedLatestBackup = p.LatestBackup
 		}
+		st.ObservedNewestWALSegment = p.NewestWALSegment
 	}
 	if p.Inventory != nil || p.InventoryObsolete {
 		st.ObservedInventory = p.Inventory

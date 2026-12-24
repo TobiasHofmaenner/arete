@@ -101,6 +101,18 @@ var (
 		[]string{"br", labelFormat},
 	)
 
+	// NewestWALSegmentAgeSeconds is now() - observedNewestWALSegment.archivedAt.
+	// It bounds what a loss of the database would cost, but a high value alone
+	// is not a fault: an idle database archives nothing.
+	NewestWALSegmentAgeSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "arete_newest_wal_segment_age_seconds",
+			Help: "Seconds since the newest WAL segment was archived. An idle database archives nothing, " +
+				"so a high value alone is not a fault.",
+		},
+		[]string{"br", labelFormat},
+	)
+
 	// InventoryObjects mirrors observedInventory.objectCount.
 	InventoryObjects = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -169,6 +181,7 @@ func init() {
 		E4ThroughputBPS,
 		E4BytesTransferred,
 		BackupAgeSeconds,
+		NewestWALSegmentAgeSeconds,
 		InventoryObjects,
 		InventoryBytes,
 		InventoryTimestamp,
@@ -188,6 +201,7 @@ var perRepository = []interface {
 	E4ThroughputBPS,
 	E4BytesTransferred,
 	BackupAgeSeconds,
+	NewestWALSegmentAgeSeconds,
 	InventoryObjects,
 	InventoryBytes,
 	InventoryTimestamp,

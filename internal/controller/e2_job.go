@@ -304,18 +304,24 @@ func (r *BackupRepositoryReconciler) validatorImageFor(format aretev1alpha1.Back
 //
 // claimedLatestBackup population is per-format:
 //   - wal-g: owned by E1 sentinel parsing (sentinels are plaintext).
-//     E2 just runs `backup-list` for the exit code → MetadataValid.
+//     E2 just runs `backup-list` for the exit code → MetadataValid. Whether
+//     the newest backup is complete is a check of its own, BackupComplete
+//     (see walg_complete.go).
 //   - restic: owned by E2 here — `restic snapshots --json` emits
 //     structured per-snapshot detail the controller parses. See
 //     e2_output.go.
 func e2ArgsFor(format aretev1alpha1.BackupFormat) []string {
 	switch format {
 	case aretev1alpha1.BackupFormatWalg:
-		// `backup-list` exit code proves catalog is decryptable + parseable.
+		// `backup-list` lists the names of the sentinels and opens none of
+		// them. Exit 0 proves that wal-g reaches the repository with the
+		// Job's environment, and nothing about any single backup: it is 0 for
+		// a repository without backups too.
 		// `--detail --json` combo silently produces no output in wal-g
 		// 3.0.5; per-backup detail comes from E1 sentinel parsing instead.
-		// `wal-verify integrity/timeline` intentionally NOT here — they
-		// require a live Postgres connection (current LSN/timeline).
+		// `wal-verify` is not used: it needs a connection to the running
+		// database, and exits 0 even when it finds a gap. `wal-show` exits 0
+		// as well and lists the whole archive.
 		return []string{"backup-list"}
 	case aretev1alpha1.BackupFormatRestic:
 		// `restic check` validates index/data integrity (returns exit 0

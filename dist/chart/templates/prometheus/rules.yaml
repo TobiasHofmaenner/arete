@@ -54,7 +54,7 @@ spec:
     - alert: AreteValidationWithoutResult
       expr: |
         max by (br, format, condition) (
-          arete_condition_state{condition=~"MetadataValid|SampledIntegrityValid|FullRetrievalCompleted"}
+          arete_condition_state{condition=~"MetadataValid|BackupComplete|SampledIntegrityValid|FullRetrievalCompleted"}
         ) == -1
       for: 2h
       labels:
@@ -115,6 +115,21 @@ spec:
           {{`{{ $labels.br }}`}}. Likely producer/consumer drift —
           check the latest E2 Job's logs. Restoration may still work,
           but the backup metadata can't be parsed reliably.
+
+    # The newest wal-g base backup lacks files or WAL. Uploads in progress are
+    # already tolerated by arete itself and do not make the condition False.
+    - alert: AreteBackupIncomplete
+      expr: arete_condition_state{condition="BackupComplete"} == 0
+      for: 30m
+      labels:
+        severity: critical
+      annotations:
+        summary: "BackupRepository {{`{{ $labels.br }}`}} newest backup is incomplete"
+        description: |
+          Files of the newest base backup in {{`{{ $labels.br }}`}} are missing, or
+          the WAL archive has a gap behind it. A restore fails, or ends at the gap
+          without an error. The condition message names what is missing:
+          kubectl describe br {{`{{ $labels.br }}`}}. A new base backup repairs it.
 
     # E3 sample retrieval failure — random samples can't be decrypted
     # or fetched. This is the strongest signal short of a real DR

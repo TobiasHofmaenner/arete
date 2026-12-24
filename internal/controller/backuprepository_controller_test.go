@@ -98,6 +98,26 @@ var _ = Describe("BackupRepository Controller", func() {
 			}
 		})
 
+		It("stores the newest WAL segment in status", func() {
+			br := valid("status-newest-wal")
+			br.Spec.Format = aretev1alpha1.BackupFormatWalg
+			Expect(k8sClient.Create(ctx, br)).To(Succeed())
+			defer func() { Expect(k8sClient.Delete(ctx, br)).To(Succeed()) }()
+
+			archivedAt := metav1.NewTime(time.Date(2026, 11, 1, 3, 0, 0, 0, time.UTC))
+			br.Status.ObservedNewestWALSegment = &aretev1alpha1.WALSegmentStatus{
+				Name: "000000010000000000000014", ArchivedAt: archivedAt,
+			}
+			Expect(k8sClient.Status().Update(ctx, br)).To(Succeed())
+
+			// A field missing from the CRD would be dropped without an error.
+			var got aretev1alpha1.BackupRepository
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: br.Name}, &got)).To(Succeed())
+			Expect(got.Status.ObservedNewestWALSegment).NotTo(BeNil())
+			Expect(got.Status.ObservedNewestWALSegment.Name).To(Equal("000000010000000000000014"))
+			Expect(got.Status.ObservedNewestWALSegment.ArchivedAt.Time.Equal(archivedAt.Time)).To(BeTrue())
+		})
+
 		It("rejects a plain-http endpoint", func() {
 			br := valid("validation-http")
 			br.Spec.S3.Endpoint = "http://s3.example.com"
