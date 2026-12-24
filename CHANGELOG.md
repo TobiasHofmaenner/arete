@@ -12,6 +12,8 @@ of the GitHub release.
 
 ## [Unreleased]
 
+## [0.6.0-rc.1] - 2026-12-24
+
 ### Added
 
 - Images and the chart are signed with cosign and carry a build provenance
@@ -427,7 +429,8 @@ No changes for users.
 Older releases are described by the
 [commit history](https://github.com/TobiasHofmaenner/arete/commits/v0.5.26).
 
-[Unreleased]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.38...HEAD
+[Unreleased]: https://github.com/TobiasHofmaenner/arete/compare/v0.6.0-rc.1...HEAD
+[0.6.0-rc.1]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.38...v0.6.0-rc.1
 [0.5.38]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.37...v0.5.38
 [0.5.37]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.36...v0.5.37
 [0.5.36]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.35...v0.5.36
