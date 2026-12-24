@@ -22,6 +22,12 @@ jobs:
     name: chart
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      # For hack/push-chart.sh.
+      registry:
+        image: registry:3.1.4@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports:
+          - 5000:5000
     permissions:
       contents: read
     steps:
@@ -49,6 +55,20 @@ jobs:
 
       - name: Test the alerting rules
         run: make test-alerts
+
+      # The same steps as in release.yaml, with a registry on this runner.
+      - name: Publish the chart to a local registry and pull it again
+        env:
+          VERSION: 0.0.0-ci
+          REPOSITORY: localhost:5000/published/arete
+        run: |
+          helm package dist/chart --version "${VERSION}" --app-version "${VERSION}" --destination "${RUNNER_TEMP}"
+          digest=$(hack/push-chart.sh "${RUNNER_TEMP}/arete-${VERSION}.tgz" "${REPOSITORY}")
+          skopeo copy --preserve-digests --src-tls-verify=false --dest-tls-verify=false \
+            "docker://${REPOSITORY}@${digest}" "docker://${REPOSITORY}:${VERSION}"
+          mkdir "${RUNNER_TEMP}/pulled"
+          helm pull --plain-http "oci://${REPOSITORY}" --version "${VERSION}" --destination "${RUNNER_TEMP}/pulled"
+          cmp "${RUNNER_TEMP}/arete-${VERSION}.tgz" "${RUNNER_TEMP}/pulled/arete-${VERSION}.tgz"
 
       - name: Create kind cluster
         run: make setup-test-e2e KIND_CLUSTER=chart
