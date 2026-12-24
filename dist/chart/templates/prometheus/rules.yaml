@@ -115,8 +115,8 @@ spec:
         summary: "BackupRepository {{`{{ $labels.br }}`}} E4 (full retrieval) failing"
         description: |
           arete's full-retrieval validator is failing on
-          {{`{{ $labels.br }}`}}. Inspect the latest E4 Job and the
-          PVC arete-e4-{{`{{ $labels.br }}`}}.
+          {{`{{ $labels.br }}`}}. Inspect the latest E4 Job in the
+          namespace of the credentials Secret, within ten minutes of its end.
 
   - name: arete.freshness
     interval: 1m
@@ -165,6 +165,36 @@ spec:
           ten minutes is aborted. If listings succeed and
           status.observedInventory has no observedAt, the installed CRD is
           older than the controller.
+
+    # A validation is due and has not started. The usual cause is the
+    # cluster-wide limit on validation Jobs, which delays runs but must never
+    # hide that they do not happen. Two hours is far more than a queue should
+    # take, since every Job is stopped after 30 minutes (E4: one hour).
+    #
+    # The metric is the time the run became due, not a duration, so the alert
+    # also fires while the controller hangs. AreteValidationStopped does not
+    # cover a repository whose validation never ran since the controller
+    # started: it has no counter yet.
+    - alert: AreteValidationWaiting
+      expr: |
+        time() - max by (br, format, level, reason) (
+          arete_validation_waiting_since_timestamp_seconds
+        ) > 2 * 3600
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "BackupRepository {{`{{ $labels.br }}`}} {{`{{ $labels.level }}`}} is overdue and does not start"
+        description: |
+          The {{`{{ $labels.level }}`}} validation of {{`{{ $labels.br }}`}} has been due for
+          {{`{{ $value | humanizeDuration }}`}}. Reason: {{`{{ $labels.reason }}`}}.
+          LimitReached: too many repositories for the limit
+          (chart value validationJobs.maxConcurrent), or Jobs that do not end.
+          RepositoryBusy: another validation of the same repository runs.
+          ListingPending: a sampled retrieval needs a full listing of the
+          repository, and others are listed first or the last attempt failed.
+          StartFailed: the Job cannot be created, see the controller log.
+          CredentialsUnavailable: the credentials Secret is missing or incomplete.
 
     # E4 throughput regression — paged early so you can investigate
     # before the next real DR. 30% drop vs 30d median trips it.

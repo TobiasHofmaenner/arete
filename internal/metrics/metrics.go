@@ -29,8 +29,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
-// labelFormat is the metric label carrying the backup format (restic, walg).
-const labelFormat = "format"
+const (
+	// labelFormat is the metric label carrying the backup format (restic, walg).
+	labelFormat = "format"
+	// labelLevel is the metric label carrying the validation level (e2, e3, e4).
+	labelLevel = "level"
+)
 
 var (
 	// ValidationRunsTotal counts completed E2/E3/E4 Jobs by outcome.
@@ -40,7 +44,7 @@ var (
 			Name: "arete_validation_runs_total",
 			Help: "Total completed E2/E3/E4 validation Jobs by outcome.",
 		},
-		[]string{"br", labelFormat, "level", "result"},
+		[]string{"br", labelFormat, labelLevel, "result"},
 	)
 
 	// ValidationDurationSeconds tracks Job wall-clock time. Buckets cover
@@ -52,7 +56,7 @@ var (
 			Help:    "Wall-clock duration of E2/E3/E4 validation Jobs.",
 			Buckets: prometheus.ExponentialBuckets(1, 2, 12),
 		},
-		[]string{"br", labelFormat, "level"},
+		[]string{"br", labelFormat, labelLevel},
 	)
 
 	// E4ThroughputBPS mirrors status.lastFullRetrieval.throughputBytesPerSec.
@@ -128,6 +132,20 @@ var (
 		},
 		[]string{"br", labelFormat, "condition"},
 	)
+
+	// ValidationWaitingSince is the time at which a validation became due
+	// that has not started yet, as a Unix timestamp. The series exists only
+	// while the validation waits. A timestamp, unlike a duration, keeps
+	// growing older when the controller itself stops.
+	// Labels: br, format, level (e2|e3|e4), reason (LimitReached|
+	// RepositoryBusy|ListingPending|StartFailed|CredentialsUnavailable).
+	ValidationWaitingSince = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "arete_validation_waiting_since_timestamp_seconds",
+			Help: "Unix time since when a due E2/E3/E4 validation has been waiting to start. Absent when none waits.",
+		},
+		[]string{"br", labelFormat, labelLevel, "reason"},
+	)
 )
 
 func init() {
@@ -141,6 +159,7 @@ func init() {
 		InventoryBytes,
 		InventoryTimestamp,
 		ConditionState,
+		ValidationWaitingSince,
 	)
 }
 
@@ -158,6 +177,7 @@ var perRepository = []interface {
 	InventoryBytes,
 	InventoryTimestamp,
 	ConditionState,
+	ValidationWaitingSince,
 }
 
 // DeleteRepository removes every series that belongs to the named

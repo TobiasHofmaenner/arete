@@ -25,11 +25,13 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -121,14 +123,22 @@ var _ = Describe("BackupRepository Controller", func() {
 				running.Add(-1)
 			})
 
+			// Nothing in envtest deletes the Jobs with their owners, and they
+			// would count against the limit on validation Jobs elsewhere.
+			// This runs after the manager has stopped.
+			DeferCleanup(k8sClient.DeleteAllOf, &batchv1.Job{}, client.InNamespace("default"),
+				client.PropagationPolicy(metav1.DeletePropagationBackground))
 			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 				Scheme:     k8sClient.Scheme(),
+				Cache:      CacheOptions(),
+				Client:     ClientOptions(),
 				Metrics:    metricsserver.Options{BindAddress: "0"},
 				Controller: config.Controller{SkipNameValidation: new(true)},
 			})
 			Expect(err).NotTo(HaveOccurred())
 			Expect((&BackupRepositoryReconciler{
-				Client: mgr.GetClient(), Scheme: mgr.GetScheme(), ValidatorImages: ValidatorImages{Restic: "restic:test"},
+				Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(),
+				ValidatorImages: ValidatorImages{Restic: "restic:test"},
 			}).SetupWithManager(mgr)).To(Succeed())
 			mgrCtx, stop := context.WithCancel(ctx)
 			stopped := make(chan error, 1)

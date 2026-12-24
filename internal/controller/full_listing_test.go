@@ -754,6 +754,12 @@ func TestReconcile_E3TakesPartInTheLimit(t *testing.T) {
 	if f.walks() != 0 || e3Samples(t, r) != nil {
 		t.Fatalf("E3 listed the repository (%d) while another one was being listed", f.walks())
 	}
+	if got := waitingSeries(t, br.Name, labelLevelE3); len(got) != 1 || got[waitListingPending] == 0 {
+		t.Errorf("the wait for the listing is not visible: %v", got)
+	}
+	if len(r.queue.starting) != 0 {
+		t.Error("a validation slot is reserved while E3 waits for a listing")
+	}
 
 	r.listings.leave(someoneElse)
 	wantWoken(t, r, br.Name)
@@ -764,6 +770,27 @@ func TestReconcile_E3TakesPartInTheLimit(t *testing.T) {
 	// The walk was made anyway, so the inventory uses it.
 	if objectCount(got) != 31 {
 		t.Errorf("inventory = %d objects, want 31", objectCount(got))
+	}
+	if got := waitingSeries(t, br.Name, labelLevelE3); len(got) != 0 {
+		t.Errorf("E3 runs and is still reported as waiting: %v", got)
+	}
+}
+
+// The listing is the expensive part of starting E3. It is not made for a Job
+// that may not start, and the place in the line goes to the next repository.
+func TestReconcile_E3DoesNotListWithoutASlot(t *testing.T) {
+	f := newFakeS3(t)
+	br := e3Repository(f, "no-slot", 30)
+	br.Status.ObservedInventory = inventoryOf(time.Now().Add(-time.Minute), 42)
+	r := startController(t, br, runningJobOf(namedRepository("other", time.Hour)))
+	r.MaxConcurrentValidations = 1
+
+	probe(t.Context(), t, r, br.Name)
+	if f.walks() != 0 || r.listings.running != "" || len(r.listings.waiting) != 0 {
+		t.Errorf("%d full listings, running %q, waiting %v", f.walks(), r.listings.running, r.listings.waiting)
+	}
+	if got := waitingSeries(t, br.Name, labelLevelE3); len(got) != 1 || got[waitLimitReached] == 0 {
+		t.Errorf("waiting series: %v, want %s", got, waitLimitReached)
 	}
 }
 
@@ -822,10 +849,11 @@ func TestReconcile_E3WithoutWALDoesNotWalk(t *testing.T) {
 func TestE3Command_ErrorsReachTheCaller(t *testing.T) {
 	br := e3Repository(newFakeS3(t), "x", 0)
 	_, _, _, err := e3CommandArgsEnv(br, func() (*fullListing, error) { return nil, errListingQueued })
-	if !errors.Is(err, errListingQueued) {
+	if !errors.Is(err, errNoSample) || !errors.Is(err, errListingQueued) {
 		t.Errorf("the caller must be able to tell waiting from failing, got %v", err)
 	}
-	if _, _, _, err := e3CommandArgsEnv(br, func() (*fullListing, error) { return &fullListing{}, nil }); err == nil {
+	_, _, _, err = e3CommandArgsEnv(br, func() (*fullListing, error) { return &fullListing{}, nil })
+	if err == nil || errors.Is(err, errNoSample) {
 		t.Error("a repository without WAL segments has nothing to verify; that is an error, not a success")
 	}
 }

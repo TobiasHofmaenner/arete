@@ -29,7 +29,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -78,10 +80,52 @@ func e4JobName(br *aretev1alpha1.BackupRepository) string {
 	return fmt.Sprintf("%s-%s", base, short)
 }
 
-// e4PVCName returns the deterministic name of the PVC arete provisions
-// for E4 retrievals on this BR. One PVC per BR — reused across runs;
-// each run wipes /work at startup.
-func e4PVCName(br *aretev1alpha1.BackupRepository) string {
+// lastFullRetrievalAt returns when the last E4 run finished, or nil.
+func lastFullRetrievalAt(br *aretev1alpha1.BackupRepository) *metav1.Time {
+	if br.Status.LastFullRetrieval == nil {
+		return nil
+	}
+	return &br.Status.LastFullRetrieval.CompletedAt
+}
+
+// e4WorkVolumeName names the volume a full retrieval writes to.
+const e4WorkVolumeName = "work"
+
+// e4WorkVolume returns the volume a full retrieval writes to.
+//
+// It is a generic ephemeral volume: Kubernetes creates the claim for the pod
+// and deletes it with the pod, whether the run succeeds, fails, is stopped at
+// its deadline or loses its BackupRepository. Every run therefore starts on an
+// empty volume, nothing it restored outlives it, and arete never deletes a
+// claim itself. If a claim of the same name exists already and does not belong
+// to the pod, Kubernetes does not use it and the pod does not start.
+func e4WorkVolume(br *aretev1alpha1.BackupRepository) corev1.Volume {
+	return corev1.Volume{
+		Name: e4WorkVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Ephemeral: &corev1.EphemeralVolumeSource{
+				VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{labelOwnerName: br.Name, labelLevel: labelLevelE4},
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						StorageClassName: br.Spec.FullRetrievalStorageClass,
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceStorage: *br.Spec.FullRetrievalPVCSize,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// legacyE4ClaimName is the name of the claim earlier versions created once per
+// repository and kept until the BackupRepository was deleted.
+func legacyE4ClaimName(br *aretev1alpha1.BackupRepository) string {
 	base := fmt.Sprintf("arete-e4-%s", br.Name)
 	if len(base) > 50 {
 		base = base[:50]
@@ -89,121 +133,76 @@ func e4PVCName(br *aretev1alpha1.BackupRepository) string {
 	return base
 }
 
-// ensureE4PVC creates the BR's E4 PVC if it doesn't exist. Idempotent.
-// Owned by the BR so it gets cleaned up when the BR is deleted.
-func (r *BackupRepositoryReconciler) ensureE4PVC(
+// removeLegacyE4Claim deletes the claim an earlier version left for br. It can
+// still hold restored data from a run that was stopped.
+//
+// Only a claim that arete's labels mark and that this very BackupRepository
+// controls is deleted. The name alone proves nothing: anyone can create a
+// claim with that name, and long repository names were cut off.
+//
+// It looks once per repository after a start. Call it only while no Job of br
+// runs.
+func (r *BackupRepositoryReconciler) removeLegacyE4Claim(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) error {
-	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      e4PVCName(br),
-			Namespace: br.Spec.S3.CredentialsSecret.Namespace,
-			Labels: map[string]string{
-				labelOwnerName: br.Name,
-				labelLevel:     labelLevelE4,
-			},
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			StorageClassName: br.Spec.FullRetrievalStorageClass,
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: *br.Spec.FullRetrievalPVCSize,
-				},
-			},
-		},
+	if _, done := r.legacyClaimsChecked.Load(br.Name); done {
+		return nil
 	}
-	if err := controllerutil.SetControllerReference(br, pvc, r.Scheme); err != nil {
-		return fmt.Errorf("set pvc owner reference: %w", err)
+	var pvc corev1.PersistentVolumeClaim
+	key := types.NamespacedName{Namespace: br.Spec.S3.CredentialsSecret.Namespace, Name: legacyE4ClaimName(br)}
+	err := r.Get(ctx, key, &pvc)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("get claim %s: %w", key, err)
+	case metav1.IsControlledBy(&pvc, br) &&
+		pvc.Labels[labelOwnerName] == br.Name && pvc.Labels[labelLevel] == labelLevelE4:
+		if err := r.Delete(ctx, &pvc, client.Preconditions{UID: &pvc.UID}); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete claim %s: %w", key, err)
+		}
+		logf.FromContext(ctx).Info("Deleted the full retrieval volume of an earlier version", "claim", key)
 	}
-	if err := r.Create(ctx, pvc); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create pvc: %w", err)
-	}
+	r.legacyClaimsChecked.Store(br.Name, struct{}{})
 	return nil
 }
 
-// spawnE4Job creates an E4 full-retrieval Job. Provisions the PVC first
-// if missing, then creates the Job that mounts it at /work. forced is
-// passed through as the trigger-source label so ingest can record it.
+// spawnE4Job creates an E4 full-retrieval Job with its own volume at /work.
+// forced is recorded as the trigger-source label so ingest can report it.
 func (r *BackupRepositoryReconciler) spawnE4Job(
 	ctx context.Context, br *aretev1alpha1.BackupRepository, forced bool,
 ) (*batchv1.Job, error) {
-	triggerSource := string(aretev1alpha1.TriggerSourceScheduled)
-	if forced {
-		triggerSource = string(aretev1alpha1.TriggerSourceManual)
-	}
-	image, err := r.validatorImageFor(br.Spec.Format)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.ensureE4PVC(ctx, br); err != nil {
-		return nil, err
-	}
-
 	cmd, args, env, err := r.e4CommandArgsEnv(br)
 	if err != nil {
 		return nil, err
 	}
-
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      e4JobName(br),
-			Namespace: br.Spec.S3.CredentialsSecret.Namespace,
-			Labels: map[string]string{
-				labelOwnerName:     br.Name,
-				labelLevel:         labelLevelE4,
-				labelTriggerSource: triggerSource,
-			},
-		},
-		Spec: batchv1.JobSpec{
-			TTLSecondsAfterFinished: new(int32(600)),
-			BackoffLimit:            new(int32(0)),
-			ActiveDeadlineSeconds:   new(int64(e4ActiveDeadline.Seconds())),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy:   corev1.RestartPolicyNever,
-					SecurityContext: restrictedPodSecurityContext(),
-					Containers: []corev1.Container{{
-						Name:            validatorContainerName,
-						Image:           image,
-						Command:         cmd,
-						Args:            args,
-						SecurityContext: restrictedContainerSecurityContext(),
-						Env:             env,
-						VolumeMounts: []corev1.VolumeMount{{
-							Name:      "work",
-							MountPath: "/work",
-						}},
-					}},
-					Volumes: []corev1.Volume{{
-						Name: "work",
-						VolumeSource: corev1.VolumeSource{
-							PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-								ClaimName: e4PVCName(br),
-							},
-						},
-					}},
-				},
-			},
-		},
+	job, err := r.newValidationJob(br, validatorRun{
+		level:    labelLevelE4,
+		jobName:  e4JobName(br),
+		command:  cmd,
+		args:     args,
+		env:      env,
+		deadline: e4ActiveDeadline,
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if err := controllerutil.SetControllerReference(br, job, r.Scheme); err != nil {
-		return nil, fmt.Errorf("set job owner reference: %w", err)
+	job.Labels[labelTriggerSource] = string(aretev1alpha1.TriggerSourceScheduled)
+	if forced {
+		job.Labels[labelTriggerSource] = string(aretev1alpha1.TriggerSourceManual)
 	}
-	if err := r.Create(ctx, job); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return job, nil
-		}
-		return nil, fmt.Errorf("create job: %w", err)
-	}
-	return job, nil
+	pod := &job.Spec.Template.Spec
+	pod.Volumes = append(pod.Volumes, e4WorkVolume(br))
+	pod.Containers[0].VolumeMounts = append(pod.Containers[0].VolumeMounts,
+		corev1.VolumeMount{Name: e4WorkVolumeName, MountPath: e4WorkDir})
+
+	return job, r.submitValidationJob(ctx, job)
 }
 
 // e4CommandArgsEnv builds per-format Job invocation parameters. Each
-// script wipes /work at startup, runs the format-specific full-retrieval
-// command, and emits a final `STATS rc=… duration=… bytes=…` line that
-// ingestE4Result parses into FullRetrievalStatus.
+// script runs the format-specific full-retrieval command and emits a final
+// `STATS rc=… duration=… bytes=…` line that ingestE4Result parses into
+// FullRetrievalStatus.
 func (r *BackupRepositoryReconciler) e4CommandArgsEnv(
 	br *aretev1alpha1.BackupRepository,
 ) (cmd, args []string, env []corev1.EnvVar, err error) {
@@ -215,7 +214,7 @@ func (r *BackupRepositoryReconciler) e4CommandArgsEnv(
 	return []string{"sh", "-c"}, []string{script}, baseEnv, nil
 }
 
-// e4WorkDir is where the E4 Job's PersistentVolumeClaim is mounted.
+// e4WorkDir is where the E4 Job's work volume is mounted.
 const e4WorkDir = "/work"
 
 // e4Script returns the shell script an E4 Job runs. workDir is a parameter

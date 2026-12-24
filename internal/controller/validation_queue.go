@@ -1,0 +1,464 @@
+/*
+Copyright 2026 Tobias Hofmaenner.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/go-logr/logr"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
+	aretemetrics "github.com/TobiasHofmaenner/arete/internal/metrics"
+)
+
+// Bounds of the cluster-wide limit on validation Jobs that run at the same
+// time. There is no value for "unlimited".
+//
+// Four is small enough that a burst (after an installation, or when many
+// repositories share the same schedule) does not saturate the store or the
+// nodes, and large enough for the usual load: with validations of ten minutes
+// four slots complete 144 runs in six hours.
+const (
+	DefaultMaxConcurrentValidations = 4
+	minMaxConcurrentValidations     = 1
+	maxMaxConcurrentValidations     = 64
+)
+
+// CheckMaxConcurrentValidations rejects a limit outside the supported range.
+func CheckMaxConcurrentValidations(n int) error {
+	if n < minMaxConcurrentValidations || n > maxMaxConcurrentValidations {
+		return fmt.Errorf("maximum number of concurrent validation Jobs is %d, must be between %d and %d",
+			n, minMaxConcurrentValidations, maxMaxConcurrentValidations)
+	}
+	return nil
+}
+
+// Reasons why a validation that is due has not started. They are the values
+// of the metric's "reason" label.
+const (
+	// waitLimitReached: the cluster-wide limit is used up, the free slots
+	// belong to repositories that have waited longer, or it is not known how
+	// many Jobs run.
+	waitLimitReached = "LimitReached"
+	// waitRepositoryBusy: another validation of the same repository runs or
+	// comes first.
+	waitRepositoryBusy = "RepositoryBusy"
+	// waitListingPending: a sampled retrieval needs a full listing of the
+	// repository, and others are listed first or the last attempt failed.
+	waitListingPending = "ListingPending"
+	// waitStartFailed: the Job could not be created.
+	waitStartFailed = "StartFailed"
+	// waitCredentialsUnavailable: the credentials Secret cannot be used.
+	waitCredentialsUnavailable = "CredentialsUnavailable"
+)
+
+var allWaitReasons = []string{
+	waitLimitReached, waitRepositoryBusy, waitListingPending, waitStartFailed, waitCredentialsUnavailable,
+}
+
+// validationWait describes a validation that is due and has not started.
+type validationWait struct {
+	since  time.Time // when the run became due
+	reason string    // one of the wait* constants
+	detail string    // the same for a human, with the numbers or the error
+}
+
+// queued reports whether the validation waits for a slot under the
+// cluster-wide limit. It then keeps the repository's place: a later level of
+// the same repository must not ask for a slot of its own.
+func (w *validationWait) queued() bool {
+	return w != nil && w.reason == waitLimitReached
+}
+
+// note returns the reason as a suffix for a condition message, or "".
+func (w *validationWait) note() string {
+	if w == nil {
+		return ""
+	}
+	return fmt.Sprintf("; due since %s but not started: %s (%s)",
+		w.since.UTC().Format(time.RFC3339), w.reason, w.detail)
+}
+
+// queueTicket is a repository's place in the queue for a validation slot.
+type queueTicket struct {
+	forced bool      // an operator asked for the run through an annotation
+	since  time.Time // when the run became due
+}
+
+// validationQueue decides who gets a free validation slot.
+//
+// Only the order of the repositories that are waiting right now is kept in
+// memory. How many Jobs run is always read from the API server, and the time a
+// repository has waited comes from its status, so after a restart the limit
+// holds from the first Job and the order is the same again as soon as each
+// repository has been reconciled once.
+//
+// A repository is in the queue only if its last reconcile asked for a slot and
+// did not get one. One that cannot start a Job for another reason does not
+// hold up those behind it.
+type validationQueue struct {
+	mu      sync.Mutex
+	waiting map[string]queueTicket // by BackupRepository name
+	// starting holds the repositories (by UID) that were given a slot and are
+	// creating their Job. They count as running until that is done.
+	starting map[types.UID]struct{}
+}
+
+// before reports whether ticket a (of repository an) goes before ticket b:
+// forced runs first, then the one that has waited longest.
+func (a queueTicket) before(b queueTicket, an, bn string) bool {
+	if a.forced != b.forced {
+		return a.forced
+	}
+	if !a.since.Equal(b.since) {
+		return a.since.Before(b.since)
+	}
+	return an < bn
+}
+
+// ahead counts the waiting repositories that go before the given one.
+// The caller holds q.mu.
+func (q *validationQueue) ahead(name string, t queueTicket) int {
+	n := 0
+	for other, ticket := range q.waiting {
+		if other != name && ticket.before(t, other, name) {
+			n++
+		}
+	}
+	return n
+}
+
+// leave removes a repository from the queue.
+func (q *validationQueue) leave(name string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.waiting, name)
+}
+
+// started gives back the reservation made by claimSlot. By now the Job exists
+// and counts by itself, or it could not be created.
+func (q *validationQueue) started(uid types.UID) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.starting, uid)
+}
+
+// front returns the names of the first n waiting repositories, in order.
+func (q *validationQueue) front(n int) []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	names := make([]string, 0, len(q.waiting))
+	for name := range q.waiting {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, k int) bool {
+		return q.waiting[names[i]].before(q.waiting[names[k]], names[i], names[k])
+	})
+	return names[:min(max(n, 0), len(names))]
+}
+
+// slotCountTimeout bounds the one API call made while the queue is locked.
+const slotCountTimeout = 15 * time.Second
+
+// startValidation starts a validation that is due, or says why it has to wait.
+//
+// allowed is false while another validation of the same repository runs or
+// comes first. create builds and submits the Job. It runs outside the queue's
+// lock, because a sampled retrieval may have to list the repository first. The
+// slot is claimed before that, so that no repository is listed in vain. While
+// it is listed the slot counts as used; only one is listed at a time.
+func (r *BackupRepositoryReconciler) startValidation(
+	ctx context.Context, br *aretev1alpha1.BackupRepository, level string, since time.Time, allowed bool,
+	create func() error,
+) (started bool, wait *validationWait) {
+	log := logf.FromContext(ctx).WithValues("level", level)
+	if !allowed {
+		return false, &validationWait{since: since, reason: waitRepositoryBusy,
+			detail: "another validation of this repository runs or comes first"}
+	}
+	if wait := r.claimSlot(ctx, br, since); wait != nil {
+		log.Info("Validation is due but has to wait",
+			"dueSince", since, "reason", wait.reason, "detail", wait.detail)
+		return false, wait
+	}
+	defer r.queue.started(br.UID)
+
+	if err := create(); errors.Is(err, errNoSample) {
+		log.Info("Validation is due but has to wait",
+			"dueSince", since, "reason", waitListingPending, "detail", err.Error())
+		return false, &validationWait{since: since, reason: waitListingPending, detail: err.Error()}
+	} else if err != nil {
+		log.Error(err, "Could not start validation Job")
+		return false, &validationWait{since: since, reason: waitStartFailed, detail: err.Error()}
+	}
+	log.Info("Started validation Job", "format", br.Spec.Format, "dueSince", since)
+	return true, nil
+}
+
+// claimSlot reserves one of the cluster-wide validation slots for br. It
+// returns nil when br may create a Job now; the caller must then call
+// queue.started. Otherwise it returns why br has to wait.
+func (r *BackupRepositoryReconciler) claimSlot(
+	ctx context.Context, br *aretev1alpha1.BackupRepository, since time.Time,
+) *validationWait {
+	q := &r.queue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.waiting, br.Name)
+	ticket := queueTicket{forced: r.forcePending(br), since: since}
+	wait := func(detail string) *validationWait {
+		if q.waiting == nil {
+			q.waiting = map[string]queueTicket{}
+		}
+		q.waiting[br.Name] = ticket
+		return &validationWait{since: since, reason: waitLimitReached, detail: detail}
+	}
+
+	// Read from the API server, not from the cache: a Job another worker has
+	// just created may not have reached the cache yet.
+	ctx, cancel := context.WithTimeout(ctx, slotCountTimeout)
+	defer cancel()
+	running, err := runningValidations(ctx, r.liveReader())
+	if err != nil {
+		// Unknown is treated as full: better a late run than too many.
+		return wait("could not count the running validation Jobs: " + err.Error())
+	}
+	if running[br.UID] > 0 {
+		return &validationWait{since: since, reason: waitRepositoryBusy,
+			detail: "another validation of this repository runs"}
+	}
+
+	used := 0
+	for _, jobs := range running {
+		used += jobs
+	}
+	for uid := range q.starting {
+		if running[uid] == 0 {
+			used++
+		}
+	}
+
+	limit := r.maxConcurrentValidations()
+	if ahead := q.ahead(br.Name, ticket); used+ahead >= limit {
+		return wait(fmt.Sprintf("%d of at most %d validation Jobs run in the cluster, %d repositories go first",
+			used, limit, ahead))
+	}
+	if q.starting == nil {
+		q.starting = map[types.UID]struct{}{}
+	}
+	q.starting[br.UID] = struct{}{}
+	return nil
+}
+
+// maxConcurrentValidations returns the configured limit, or the default when
+// the reconciler was built without one.
+func (r *BackupRepositoryReconciler) maxConcurrentValidations() int {
+	if r.MaxConcurrentValidations == 0 {
+		return DefaultMaxConcurrentValidations
+	}
+	return r.MaxConcurrentValidations
+}
+
+// liveReader reads from the API server where one is configured.
+func (r *BackupRepositoryReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// forcePending reports whether an annotation asks for a validation of br that
+// has not been honoured yet. The whole repository then goes first, not only
+// the level that was asked for: a scheduled run that comes before the forced
+// one would otherwise make it wait at the end of the queue.
+func (r *BackupRepositoryReconciler) forcePending(br *aretev1alpha1.BackupRepository) bool {
+	_, revalidate := r.resolveForceRevalidate(br, logr.Discard())
+	_, e4 := r.resolveForceE4(br, logr.Discard())
+	return revalidate || e4
+}
+
+// runningValidations counts the validation Jobs that run in the whole
+// cluster, by the UID of the BackupRepository that controls them.
+//
+// The label alone does not make a Job count. Anyone who may create Jobs in a
+// namespace can set it, and could use up the limit for everybody.
+func runningValidations(ctx context.Context, c client.Reader) (map[types.UID]int, error) {
+	var jobs batchv1.JobList
+	if err := c.List(ctx, &jobs, client.HasLabels{labelOwnerName}); err != nil {
+		return nil, err
+	}
+	running := map[types.UID]int{}
+	for i := range jobs.Items {
+		if owner := validationJobOwner(&jobs.Items[i]); owner != nil && jobHoldsSlot(&jobs.Items[i]) {
+			running[owner.UID]++
+		}
+	}
+	return running, nil
+}
+
+// validationJobOwner returns the owner reference of the BackupRepository that
+// controls the object, or nil when it is not one of arete's.
+func validationJobOwner(obj client.Object) *metav1.OwnerReference {
+	ref := metav1.GetControllerOf(obj)
+	if ref == nil || ref.Kind != "BackupRepository" {
+		return nil
+	}
+	if gv, err := schema.ParseGroupVersion(ref.APIVersion); err != nil || gv.Group != aretev1alpha1.GroupVersion.Group {
+		return nil
+	}
+	return ref
+}
+
+// jobHoldsSlot reports whether a Job counts against the cluster-wide limit.
+//
+// That is narrower than jobInFlight. A Job whose outcome is decided
+// (FailureTarget, SuccessCriteriaMet) only waits for its pods to go away. On a
+// node that is down this takes until the node returns, and validation of every
+// other repository must not wait for that. A suspended Job does not run.
+func jobHoldsSlot(j *batchv1.Job) bool {
+	if j.Spec.Suspend != nil && *j.Spec.Suspend {
+		return false
+	}
+	for _, c := range j.Status.Conditions {
+		if c.Status == corev1.ConditionTrue &&
+			(c.Type == batchv1.JobFailureTarget || c.Type == batchv1.JobSuccessCriteriaMet) {
+			return false
+		}
+	}
+	return jobInFlight(j)
+}
+
+// waitingSince returns when a run that has to start now became due.
+//
+// last is the end of the previous run of the level and condType the condition
+// the level reports. For a level that never ran, the condition's transition
+// time is used: it was set to Unknown when the level was enabled. The start
+// time of the controller is never used, so a restart does not reset the wait.
+// forcedAt is the time in the annotation when the run was asked for by hand
+// and is not due by its schedule.
+func waitingSince(
+	br *aretev1alpha1.BackupRepository, last *metav1.Time, interval time.Duration,
+	condType string, forcedAt, now time.Time,
+) time.Time {
+	if last != nil {
+		if due := last.Add(interval); !due.After(now) {
+			return due
+		}
+		return forcedAt
+	}
+	if c := apimeta.FindStatusCondition(br.Status.Conditions, condType); c != nil {
+		return c.LastTransitionTime.Time
+	}
+	return now
+}
+
+// publishWaits exports, per level, since when and why a due validation has
+// not started. A level that does not wait has no series.
+func publishWaits(br *aretev1alpha1.BackupRepository, waits map[string]*validationWait) {
+	for _, level := range []string{labelLevelE2, labelLevelE3, labelLevelE4} {
+		w := waits[level]
+		for _, reason := range allWaitReasons {
+			labels := []string{br.Name, string(br.Spec.Format), level, reason}
+			if w != nil && w.reason == reason {
+				aretemetrics.ValidationWaitingSince.WithLabelValues(labels...).Set(float64(w.since.Unix()))
+			} else {
+				aretemetrics.ValidationWaitingSince.DeleteLabelValues(labels...)
+			}
+		}
+	}
+}
+
+// waitsForCredentials returns the levels that are due by their schedule while
+// the credentials cannot be used. Nothing is started in that state, and the
+// wait must be as visible as any other.
+func waitsForCredentials(br *aretev1alpha1.BackupRepository, now time.Time, cause error) map[string]*validationWait {
+	waits := map[string]*validationWait{}
+	add := func(level string, last *metav1.Time, interval time.Duration, condType string) {
+		waits[level] = &validationWait{
+			since:  waitingSince(br, last, interval, condType, now, now),
+			reason: waitCredentialsUnavailable,
+			detail: cause.Error(),
+		}
+	}
+	if last := br.Status.VerifiedLastValidationAt; shouldSpawnE2(br, last, now) {
+		add(labelLevelE2, last, br.Spec.MetadataValidationInterval.Duration, aretev1alpha1.ConditionMetadataValid)
+	}
+	if last := br.Status.VerifiedLastSampledRetrievalAt; shouldSpawnE3(br, last, now) {
+		add(labelLevelE3, last, br.Spec.SampledRetrievalInterval.Duration, aretev1alpha1.ConditionSampledIntegrityValid)
+	}
+	if last := lastFullRetrievalAt(br); shouldSpawnE4(br, last, now) {
+		add(labelLevelE4, last, br.Spec.FullRetrievalInterval.Duration, aretev1alpha1.ConditionFullRetrievalCompleted)
+	}
+	return waits
+}
+
+// slotFreedPredicate passes the Job events after which a slot is free: the
+// Job stopped running, or was deleted while it ran.
+type slotFreedPredicate struct {
+	predicate.Funcs
+}
+
+func (slotFreedPredicate) Create(event.CreateEvent) bool   { return false }
+func (slotFreedPredicate) Generic(event.GenericEvent) bool { return false }
+
+func (slotFreedPredicate) Update(e event.UpdateEvent) bool {
+	before, ok1 := e.ObjectOld.(*batchv1.Job)
+	after, ok2 := e.ObjectNew.(*batchv1.Job)
+	return ok1 && ok2 && jobHoldsSlot(before) && !jobHoldsSlot(after)
+}
+
+func (slotFreedPredicate) Delete(e event.DeleteEvent) bool {
+	job, ok := e.Object.(*batchv1.Job)
+	return ok && jobHoldsSlot(job)
+}
+
+// nextInQueue wakes as many of the first waiting repositories as there are
+// free slots. Without it a free slot would stay unused until the next probe
+// of the repository whose turn it is. That probe remains the fallback.
+func (r *BackupRepositoryReconciler) nextInQueue(ctx context.Context, _ client.Object) []reconcile.Request {
+	running, err := runningValidations(ctx, r.Client)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Could not count the running validation Jobs")
+		return nil
+	}
+	free := r.maxConcurrentValidations()
+	for _, jobs := range running {
+		free -= jobs
+	}
+	names := r.queue.front(free)
+	requests := make([]reconcile.Request, 0, len(names))
+	for _, name := range names {
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
+	}
+	return requests
+}

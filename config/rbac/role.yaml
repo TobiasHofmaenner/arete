@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - pods
   - secrets
   verbs:
   - get
@@ -19,11 +18,14 @@ rules:
   resources:
   - persistentvolumeclaims
   verbs:
-  - create
   - delete
   - get
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
   - list
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -34,14 +36,10 @@ rules:
   - arete.arete.io
   resources:
   - backuprepositories
-  - backuprepositoryconditionals
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - arete.arete.io
@@ -56,16 +54,20 @@ rules:
   - backuprepositories/status
   - backuprepositoryconditionals/status
   verbs:
-  - get
   - patch
-  - update
+- apiGroups:
+  - arete.arete.io
+  resources:
+  - backuprepositoryconditionals
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - batch
   resources:
   - jobs
   verbs:
   - create
-  - delete
-  - get
   - list
   - watch

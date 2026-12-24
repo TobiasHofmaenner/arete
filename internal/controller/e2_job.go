@@ -28,10 +28,8 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	aretev1alpha1 "github.com/TobiasHofmaenner/arete/api/v1alpha1"
 )
@@ -202,62 +200,22 @@ func firstActiveJob(jobs []batchv1.Job) *batchv1.Job {
 }
 
 // spawnE2Job creates and submits an E2 metadata validation Job for the
-// given BackupRepository. Job runs in the credentialsSecret's namespace
-// (so it can mount the Secret directly) and is owner-referenced to the
-// cluster-scoped BackupRepository (k8s GCs the Job when the BR is deleted).
+// given BackupRepository.
 func (r *BackupRepositoryReconciler) spawnE2Job(
 	ctx context.Context, br *aretev1alpha1.BackupRepository,
 ) (*batchv1.Job, error) {
-	image, err := r.validatorImageFor(br.Spec.Format)
+	job, err := r.newValidationJob(br, validatorRun{
+		level:    labelLevelE2,
+		jobName:  e2JobName(br),
+		command:  e2CommandFor(br.Spec.Format, autoCleanStaleLocks(br)),
+		args:     e2ArgsFor(br.Spec.Format),
+		env:      validatorEnv(br.Spec),
+		deadline: jobActiveDeadline,
+	})
 	if err != nil {
 		return nil, err
 	}
-	cmd := e2CommandFor(br.Spec.Format, autoCleanStaleLocks(br))
-	args := e2ArgsFor(br.Spec.Format)
-
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      e2JobName(br),
-			Namespace: br.Spec.S3.CredentialsSecret.Namespace,
-			Labels: map[string]string{
-				labelOwnerName: br.Name,
-				labelLevel:     labelLevelE2,
-			},
-		},
-		Spec: batchv1.JobSpec{
-			TTLSecondsAfterFinished: new(int32(600)),
-			BackoffLimit:            new(int32(0)), // don't retry; spawn fresh next cycle
-			ActiveDeadlineSeconds:   new(int64(jobActiveDeadline.Seconds())),
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy:   corev1.RestartPolicyNever,
-					SecurityContext: restrictedPodSecurityContext(),
-					Containers: []corev1.Container{{
-						Name:            validatorContainerName,
-						Image:           image,
-						Command:         cmd,
-						Args:            args,
-						SecurityContext: restrictedContainerSecurityContext(),
-						Env:             validatorEnv(br.Spec),
-					}},
-				},
-			},
-		},
-	}
-
-	if err := controllerutil.SetControllerReference(br, job, r.Scheme); err != nil {
-		return nil, fmt.Errorf("set owner reference: %w", err)
-	}
-	if err := r.Create(ctx, job); err != nil {
-		// Race: previous reconcile already created this Job before its
-		// status propagated. Treat as success — the Job exists, which is
-		// what we wanted. Next reconcile will see it via the Owns watch.
-		if apierrors.IsAlreadyExists(err) {
-			return job, nil
-		}
-		return nil, fmt.Errorf("create job: %w", err)
-	}
-	return job, nil
+	return job, r.submitValidationJob(ctx, job)
 }
 
 // restrictedPodSecurityContext returns the PSS-restricted-compliant Pod-
@@ -276,14 +234,13 @@ func restrictedPodSecurityContext() *corev1.PodSecurityContext {
 }
 
 // restrictedContainerSecurityContext returns the PSS-restricted-compliant
-// container-level SecurityContext. ReadOnlyRootFilesystem intentionally
-// not set: wal-g and restic both write temporary state during validation
-// (decryption scratch, restic cache) and breaking that trades fewer false
-// negatives for a marginal hardening gain. The other guards (no priv esc,
-// no caps, non-root, runtimeDefault seccomp) are sufficient.
+// container-level SecurityContext, plus a read-only root file system. The
+// validators write only below /tmp (restic's temporary cache, WAL segments)
+// and, for a full retrieval, /work. Both are volumes.
 func restrictedContainerSecurityContext() *corev1.SecurityContext {
 	return &corev1.SecurityContext{
 		AllowPrivilegeEscalation: new(false),
+		ReadOnlyRootFilesystem:   new(true),
 		Capabilities: &corev1.Capabilities{
 			Drop: []corev1.Capability{"ALL"},
 		},
@@ -585,15 +542,15 @@ func (r *BackupRepositoryReconciler) readJobOutput(
 	if r.PodLogs == nil {
 		return "(pod log retrieval not configured)"
 	}
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods,
-		client.InNamespace(job.Namespace),
-		client.MatchingLabels{"job-name": job.Name},
-	); err != nil || len(pods.Items) == 0 {
+	pods, err := r.validatorPods(ctx, job)
+	if err != nil {
+		return fmt.Sprintf("(pod lookup failed: %s)", err.Error())
+	}
+	if len(pods) == 0 {
 		return "(no pod found for job)"
 	}
 
-	stream, err := r.PodLogs(ctx, job.Namespace, pods.Items[0].Name, 20)
+	stream, err := r.PodLogs(ctx, job.Namespace, pods[0].Name, 20)
 	if err != nil {
 		return fmt.Sprintf("(log retrieval failed: %s)", err.Error())
 	}

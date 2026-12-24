@@ -79,6 +79,8 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var printVersion bool
+	var maxConcurrentValidations int
+	var validationJobResources string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -98,6 +100,11 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.BoolVar(&printVersion, "version", false, "Print the version and exit.")
+	flag.IntVar(&maxConcurrentValidations, "max-concurrent-validations", controller.DefaultMaxConcurrentValidations,
+		"How many validation Jobs (E2 to E4) may run in the cluster at the same time, from 1 to 64. "+
+			"Repositories that are due wait for a free slot, the one that has waited longest goes first.")
+	flag.StringVar(&validationJobResources, "validation-job-resources", controller.DefaultValidationJobResources,
+		"Resource requests and limits of the validation Jobs, as JSON in the form of a container's resources.")
 	// Production logging: JSON lines, no stack trace below error level. Pass
 	// --zap-devel for the human-readable development format.
 	opts := zap.Options{
@@ -112,6 +119,16 @@ func main() {
 	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if err := controller.CheckMaxConcurrentValidations(maxConcurrentValidations); err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "max-concurrent-validations")
+		os.Exit(1)
+	}
+	jobResources, err := controller.ParseValidationJobResources(validationJobResources)
+	if err != nil {
+		setupLog.Error(err, "Invalid flag", "flag", "validation-job-resources")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -182,6 +199,8 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  controller.CacheOptions(),
+		Client:                 controller.ClientOptions(),
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -210,6 +229,8 @@ func main() {
 	}
 	setupLog.Info("validator images configured",
 		"walg", validatorImages.Walg, "restic", validatorImages.Restic)
+	setupLog.Info("Configured validation Jobs",
+		"maxConcurrent", maxConcurrentValidations, "resources", validationJobResources)
 
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
@@ -223,10 +244,13 @@ func main() {
 	}
 
 	if err := (&controller.BackupRepositoryReconciler{
-		Client:          mgr.GetClient(),
-		Scheme:          mgr.GetScheme(),
-		ValidatorImages: validatorImages,
-		PodLogs:         podLogs,
+		Client:                   mgr.GetClient(),
+		APIReader:                mgr.GetAPIReader(),
+		Scheme:                   mgr.GetScheme(),
+		ValidatorImages:          validatorImages,
+		MaxConcurrentValidations: maxConcurrentValidations,
+		JobResources:             jobResources,
+		PodLogs:                  podLogs,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "BackupRepository")
 		os.Exit(1)
