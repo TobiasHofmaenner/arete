@@ -12,9 +12,10 @@ of the GitHub release.
 
 ## [Unreleased]
 
-## [0.6.0-rc.2] - 2026-12-24
+## [0.6.0] - 2026-12-25
 
-0.6.0-rc.1 was not completed: its images exist, but there is no chart.
+The same code as 0.6.0-rc.2. The changes are listed against 0.5.38. There is no
+0.6.0-rc.1: it was not completed, its images exist without a chart.
 
 ### Added
 
@@ -431,8 +432,8 @@ No changes for users.
 Older releases are described by the
 [commit history](https://github.com/TobiasHofmaenner/arete/commits/v0.5.26).
 
-[Unreleased]: https://github.com/TobiasHofmaenner/arete/compare/v0.6.0-rc.2...HEAD
-[0.6.0-rc.2]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.38...v0.6.0-rc.2
+[Unreleased]: https://github.com/TobiasHofmaenner/arete/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.38...v0.6.0
 [0.5.38]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.37...v0.5.38
 [0.5.37]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.36...v0.5.37
 [0.5.36]: https://github.com/TobiasHofmaenner/arete/compare/v0.5.35...v0.5.36
