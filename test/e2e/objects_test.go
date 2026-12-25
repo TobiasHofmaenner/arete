@@ -52,7 +52,7 @@ const storeImage = "versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c4143
 // postgresImage runs the wal-g binary of the validator image, so its C library
 // must not be older than the one of that image.
 // renovate: datasource=docker depName=postgres
-const postgresImage = "postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57"
+const postgresImage = "postgres:19.0-trixie@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8"
 
 // imageRepository and imageTag name the images that the test builds.
 const (
