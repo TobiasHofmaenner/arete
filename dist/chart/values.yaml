@@ -6,7 +6,7 @@ controllerManager:
       # Default repository — overridable. CI builds + pushes here on tag.
       repository: ghcr.io/tobiashofmaenner/arete
       # Tag falls back to .Chart.AppVersion if empty (see deployment template)
-      tag: ""
+      tag: "@sha256:62c9b472415e3f2e2e6c5ab19027ec081011cf348e60dd50a0f7b7748dbd52ff"
     imagePullPolicy: IfNotPresent
     args:
       - "--leader-elect"
