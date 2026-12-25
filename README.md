@@ -474,9 +474,9 @@ spec:
   interval: 5m
   url: oci://ghcr.io/tobiashofmaenner/charts/arete
   ref:
-    tag: 0.5.38          # see CHANGELOG.md for the latest version
+    tag: 0.6.0           # see CHANGELOG.md for the latest version
   # Accept only charts that arete's release workflow signed. Works for versions
-  # after 0.5.38 and needs Flux 2.8 or newer.
+  # from 0.6.0 on and needs Flux 2.8 or newer.
   # verify:
   #   provider: cosign
   #   matchOIDCIdentity:
